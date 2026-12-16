@@ -12,7 +12,7 @@ from opendive import DEFAULT_MODEL, ROOT, auth, env, env_bool, save_env
 from opendive.agent import SkydiveAgent
 from opendive.capture import ScreenCapture
 from opendive.client import CodexClient
-from opendive.voice import Speaker, VoiceListener, transcribe_wav
+from opendive.voice import Speaker, VoiceListener, transcribe_wav, warm_up_voice
 from opendive.win32_input import enable_dpi_awareness, setup_windows_app
 
 log = logging.getLogger("opendive")
@@ -72,7 +72,9 @@ def _run_desktop(model: str | None, *, background: bool = False) -> int:
         sig_cursor = pyqtSignal(int, int)
         sig_cursor_clear = pyqtSignal()
         sig_approval = pyqtSignal(object)
-        sig_goal = pyqtSignal(str)
+        sig_voice_start = pyqtSignal()
+        sig_voice_audio = pyqtSignal(bytes)
+        sig_transcript = pyqtSignal(int, str, str)
         sig_toggle_chat = pyqtSignal()
         sig_escape = pyqtSignal()
         sig_speech_done = pyqtSignal()
@@ -97,7 +99,7 @@ def _run_desktop(model: str | None, *, background: bool = False) -> int:
             self._cursor = GhostCursor(app)
             self._hide_timer = QTimer(self)
             self._hide_timer.setSingleShot(True)
-            self._hide_timer.timeout.connect(lambda: self._pill.set_text(""))
+            self._hide_timer.timeout.connect(self._clear_status)
             self._agent = SkydiveAgent(
                 client=self._client,
                 capture=ScreenCapture(max_edge=int(env("OPENDIVE_MAX_EDGE", "1280"))),
@@ -105,7 +107,10 @@ def _run_desktop(model: str | None, *, background: bool = False) -> int:
                 max_steps=int(env("OPENDIVE_MAX_STEPS", "25")),
                 timeout_s=float(env("OPENDIVE_TIMEOUT_SEC", "180")),
             )
-            self._voice = VoiceListener(self._on_voice_wav, on_speech_start=self._on_speech_barge_in)
+            self._transcribing = False
+            self._voice_serial = 0
+            self._voice = VoiceListener(self.sig_voice_audio.emit, on_speech_start=self.sig_voice_start.emit)
+            threading.Thread(target=warm_up_voice, name="opendive-warmup", daemon=True).start()
 
             self.sig_state.connect(self._set_state)
             self.sig_status.connect(self._show_status)
@@ -114,10 +119,12 @@ def _run_desktop(model: str | None, *, background: bool = False) -> int:
             self.sig_cursor.connect(self._cursor.move_to)
             self.sig_cursor_clear.connect(self._cursor.clear)
             self.sig_approval.connect(self._show_approval)
-            self.sig_goal.connect(self._start_goal)
+            self.sig_voice_start.connect(self._on_speech_barge_in)
+            self.sig_voice_audio.connect(self._on_voice_wav)
+            self.sig_transcript.connect(self._finish_transcription)
             self.sig_toggle_chat.connect(self._orb.toggle_chat)
             self.sig_escape.connect(self._cancel)
-            self.sig_speech_done.connect(lambda: self._set_state(FloatingOrb.IDLE) if not self._busy else None)
+            self.sig_speech_done.connect(lambda: self._set_state(FloatingOrb.IDLE) if not self._busy and not self._transcribing else None)
             self.sig_account.connect(self._refresh_account)
             self.sig_login_result.connect(self._on_login_result)
 
@@ -128,9 +135,11 @@ def _run_desktop(model: str | None, *, background: bool = False) -> int:
             self._window.voice_hold_finished.connect(self._stop_ptt)
             self._window.muted_toggled.connect(self._orb.set_muted)
             self._window.provider_requested.connect(self._open_provider_dialog)
+            self._window.quick_chat_requested.connect(lambda: self._orb.toggle_chat(True))
             self._window.dark_mode_toggled.connect(self._set_dark_mode)
 
             self._orb.open_app_requested.connect(self._show_window)
+            self._orb.stop_requested.connect(self._cancel)
             self._orb.chat_submitted.connect(self._start_goal)
             self._orb.voice_hold_started.connect(self._start_ptt)
             self._orb.voice_hold_finished.connect(self._stop_ptt)
@@ -165,7 +174,9 @@ def _run_desktop(model: str | None, *, background: bool = False) -> int:
             email = self._account_email()
             tip = (f"Active: {self._client.provider_summary}"
                    + (f" ({email})" if email and not self._client._use_api_key else ""))
-            self._window.set_provider_summary(self._client.provider_summary, tip)
+            self._window.set_provider_summary(
+                self._client.provider_summary, tip, connected=bool(email or self._client._use_api_key)
+            )
             if self._provider_dialog is not None:
                 self._provider_dialog.set_chatgpt_account(email)
 
@@ -283,73 +294,123 @@ def _run_desktop(model: str | None, *, background: bool = False) -> int:
                 log.warning("Global hotkeys unavailable: %s", exc)
 
         def _set_hands_free(self, enabled: bool) -> None:
-            if not enabled and self._busy:
-                self._cancel()
+            if not enabled:
+                if self._busy:
+                    self._cancel()
+                self._discard_voice()
+            error = ""
             try:
                 ok = self._voice.set_hands_free(enabled and not self._orb.muted)
+                if enabled and not ok:
+                    error = "Unmute first" if self._orb.muted else "Microphone unavailable"
             except Exception as exc:
                 ok = False
-                self._show_status(f"Mic error: {exc}")
+                error = f"Mic error: {exc}"
             self._orb.set_hands_free(ok)
             self._window.set_hands_free(ok)
-            self._show_status("Listening…" if ok else "Paused listening.")
+            self._show_status(error or ("Listening…" if ok else ""), auto_hide_ms=5500 if error else 1600)
 
         def _on_muted(self, muted: bool) -> None:
             self._window.set_muted(muted)
             if muted:
+                self._discard_voice()
                 self._speaker.stop()
                 self._voice.set_hands_free(False)
                 self._orb.set_hands_free(False)
                 self._window.set_hands_free(False)
 
         def _on_speech_barge_in(self) -> None:
-            self._speaker.stop()
-            self.sig_state.emit(FloatingOrb.LISTENING)
-
-        def _start_ptt(self) -> None:
-            if self._orb.muted or self._busy:
+            if self._busy or self._transcribing or self._orb.muted or not self._orb.hands_free:
                 return
             self._speaker.stop()
-            if self._voice.start_ptt():
-                self.sig_state.emit(FloatingOrb.LISTENING)
+            self._set_state(FloatingOrb.LISTENING)
+            self._show_status("Listening…")
+
+        def _start_ptt(self) -> None:
+            if self._orb.muted or self._busy or self._transcribing:
+                return
+            self._speaker.stop()
+            try:
+                if not self._voice.start_ptt():
+                    self._show_status("Microphone unavailable", auto_hide_ms=4500)
+                    return
+            except Exception as exc:
+                self._show_status(f"Mic error: {exc}", auto_hide_ms=5500)
+                return
+            self._set_state(FloatingOrb.LISTENING)
+            self._show_status("Listening…")
 
         def _stop_ptt(self) -> None:
             wav = self._voice.stop_ptt()
             if wav:
-                threading.Thread(target=self._on_voice_wav, args=(wav,), daemon=True).start()
-            elif not self._busy:
-                self.sig_state.emit(FloatingOrb.IDLE)
+                self._begin_transcription(wav)
+            elif not self._busy and not self._transcribing and self._orb.state == FloatingOrb.LISTENING:
+                self._set_state(FloatingOrb.IDLE)
+                self._show_status("Hold while speaking, then release", auto_hide_ms=3000)
 
         def _on_voice_wav(self, wav: bytes) -> None:
-            if self._busy or self._orb.muted:
+            if self._orb.hands_free:
+                self._begin_transcription(wav)
+
+        def _begin_transcription(self, wav: bytes) -> None:
+            if self._busy or self._orb.muted or self._transcribing:
                 return
-            self.sig_state.emit(FloatingOrb.THINKING)
-            self.sig_status.emit("Listening…")
-            try:
-                text = transcribe_wav(wav)
-            except Exception as exc:
-                self.sig_status.emit(f"Voice error: {exc}")
-                self.sig_state.emit(FloatingOrb.IDLE)
+            self._transcribing = True
+            self._voice_serial += 1
+            self._voice.set_paused(True)
+            self._set_state(FloatingOrb.THINKING)
+            self._show_status("Transcribing…")
+            serial = self._voice_serial
+
+            def decode():
+                try:
+                    text = transcribe_wav(wav)
+                except Exception as exc:
+                    self.sig_transcript.emit(serial, "", f"Voice error: {exc}")
+                else:
+                    self.sig_transcript.emit(serial, text, "")
+
+            threading.Thread(target=decode, name="opendive-decode", daemon=True).start()
+
+        def _finish_transcription(self, serial: int, text: str, error: str) -> None:
+            if serial != self._voice_serial or not self._transcribing:
                 return
+            self._transcribing = False
             if text:
-                self.sig_goal.emit(text)
+                self._start_goal(text)
             else:
-                self.sig_state.emit(FloatingOrb.IDLE)
+                self._voice.set_paused(False)
+                self._set_state(FloatingOrb.IDLE)
+                self._show_status(error or "Didn't catch that. Try again.", auto_hide_ms=4500)
+
+        def _discard_voice(self) -> None:
+            # Escape, mute or a typed command supersedes any unfinished voice request.
+            self._voice_serial += 1
+            self._transcribing = False
+            self._voice.cancel_ptt()
+            if not self._busy:
+                self._voice.set_paused(False)
+                self._set_state(FloatingOrb.IDLE)
+                self._clear_status()
 
         def _start_goal(self, goal: str) -> None:
             if self._busy:
-                self._show_status("Already working — press Esc or move mouse to stop.")
+                self._show_status("Already working — press Esc to stop.", auto_hide_ms=2500)
                 return
+            if self._transcribing or self._orb.state == FloatingOrb.LISTENING:
+                self._discard_voice()
             self._busy = True
             self._abort.clear()
             self._speaker.stop()
             self._voice.set_paused(True)
             self._window.add_message("user", goal)
             self._set_state(FloatingOrb.THINKING)
-            self._show_status(goal)
-            threading.Thread(target=self._run_worker, args=(goal,), name="opendive-agent", daemon=True).start()
+            self._show_status("Thinking…")
+            threading.Thread(
+                target=self._run_worker, args=(goal, self._window.chat_id), name="opendive-agent", daemon=True
+            ).start()
 
-        def _run_worker(self, goal: str) -> None:
+        def _run_worker(self, goal: str, chat_id: int) -> None:
             def on_event(kind: str, val) -> None:
                 if kind in {"status", "thinking"} and isinstance(val, str):
                     self.sig_status.emit(val)
@@ -360,7 +421,7 @@ def _run_desktop(model: str | None, *, background: bool = False) -> int:
                 elif kind == "cursor_clear":
                     self.sig_cursor_clear.emit()
 
-            report = self._agent.run(goal, should_abort=self._abort.is_set, on_event=on_event)
+            report = self._agent.run(goal, chat_id=chat_id, should_abort=self._abort.is_set, on_event=on_event)
             self.sig_reply.emit(report.reply, report.ok)
 
         def _confirm(self, reason: str, summary: str) -> bool:
@@ -381,10 +442,17 @@ def _run_desktop(model: str | None, *, background: bool = False) -> int:
             req["ok"] = box.exec() == QMessageBox.StandardButton.Yes
             req["event"].set()
 
-        def _show_status(self, text: str) -> None:
+        def _clear_status(self) -> None:
+            self._pill.set_text("")
+            self._orb.set_status_text("")
+
+        def _show_status(self, text: str, *, auto_hide_ms: int = 0) -> None:
             self._hide_timer.stop()
-            self._pill.set_text(text, self._orb)
+            self._pill.set_text("")
+            self._orb.set_status_text(text)
             self._window.set_state(self._orb.state, text)
+            if auto_hide_ms > 0 and text:
+                self._hide_timer.start(auto_hide_ms)
 
         def _on_reply(self, text: str, ok: bool) -> None:
             self._busy = False
@@ -393,17 +461,18 @@ def _run_desktop(model: str | None, *, background: bool = False) -> int:
             self._voice.set_paused(False)
             self._window.add_message("assistant", text)
             self._set_state(FloatingOrb.IDLE)
-            self._show_status(text)
-            self._hide_timer.start(max(5000, min(16000, 2500 + 55 * len(text))))
+            self._show_status(text, auto_hide_ms=max(3500, min(9000, 2200 + 35 * len(text))))
             if ok and self._speak_replies and not self._orb.muted and not self._abort.is_set():
                 self._set_state(FloatingOrb.SPEAKING)
                 self._speaker.speak(text, on_done=self.sig_speech_done.emit)
 
         def _cancel(self) -> None:
             self._abort.set()
+            self._discard_voice()
             self._speaker.stop()
             self._on_computer_use(False)
             self._cursor.clear()
+            self._show_status("Stopped", auto_hide_ms=1400)
 
         def _start_login(self) -> None:
             self._show_status("Opening browser for ChatGPT sign-in…")
@@ -422,7 +491,7 @@ def _run_desktop(model: str | None, *, background: bool = False) -> int:
 
         def _on_login_result(self, ok: bool, message: str) -> None:
             self._refresh_account()
-            self._show_status(message)
+            self._show_status(message, auto_hide_ms=3500)
             if ok:
                 self._show_window()
             if self._provider_dialog is not None:
@@ -431,10 +500,14 @@ def _run_desktop(model: str | None, *, background: bool = False) -> int:
         def _sign_out(self) -> None:
             auth.sign_out()
             self._refresh_account()
-            self._show_status("Signed out of ChatGPT.")
+            self._show_status("Signed out of ChatGPT.", auto_hide_ms=3000)
 
         def shutdown(self) -> None:
+            app.exit(0)
+
+        def cleanup(self) -> None:
             self._abort.set()
+            self._voice_serial += 1
             self._speaker.stop()
             self._voice.close()
             if self._listener is not None:
@@ -446,10 +519,9 @@ def _run_desktop(model: str | None, *, background: bool = False) -> int:
             self._orb.hide()
             if self._tray is not None:
                 self._tray.hide()
-            app.quit()
 
     controller = DesktopController()
-    app.aboutToQuit.connect(controller.shutdown)
+    app.aboutToQuit.connect(controller.cleanup)
     return app.exec()
 
 

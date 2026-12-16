@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -27,6 +28,60 @@ class RunReport:
     elapsed_s: float = 0.0
 
 
+# Only complete launch requests for known destinations enter the local path.
+# Never treat arbitrary dictated text, arguments or protocols as launch targets.
+_SITES = {
+    "youtube": ("YouTube", "https://www.youtube.com/"),
+    "youtube music": ("YouTube Music", "https://music.youtube.com/"),
+    "google": ("Google", "https://www.google.com/"),
+    "gmail": ("Gmail", "https://mail.google.com/"),
+    "google maps": ("Google Maps", "https://maps.google.com/"),
+    "google drive": ("Google Drive", "https://drive.google.com/"),
+    "github": ("GitHub", "https://github.com/"),
+    "chatgpt": ("ChatGPT", "https://chatgpt.com/"),
+}
+_OPEN = re.compile(
+    r"(?:(?:hey )?open ?dive )?(?:please )?(?:(?:can|could|would) you )?(?:please )?"
+    r"(?:open(?: up)?|launch|start|go to|take me to|pull up) (?:my |the )?"
+    r"(?P<site>[a-z. ]+?)(?: please)?"
+)
+
+
+def quick_launch(goal: str) -> tuple[str, str] | None:
+    text = " ".join(goal.casefold().replace(",", " ").split()).rstrip(".?!")
+    match = _OPEN.fullmatch(text)
+    if not match:
+        return None
+    name = match["site"]
+    if name in {"yt", "y t", "y.t", "y. t", "you tube", "youtube.com", "www.youtube.com"}:
+        name = "youtube"
+    return _SITES.get(name)
+
+
+def _action_caption(action: dict) -> str:
+    """Fallback live action caption for the OpenDive bubble when 'say' is omitted."""
+    label = (action.get("label") or "").strip()
+    if label:
+        return label
+    kind = action.get("kind") or ""
+    if kind == "open":
+        target = (action.get("text") or action.get("target") or "").strip()
+        target = target.replace("https://", "").replace("http://", "").replace("www.", "").split("/")[0]
+        return f"Opening {target}" if target else "Opening app…"
+    if kind == "type":
+        return "Typing…"
+    if kind in {"click", "double_click", "right_click"}:
+        return "Clicking…"
+    if kind == "scroll":
+        return "Scrolling…"
+    if kind == "key":
+        keys = "+".join(action.get("keys") or [])
+        return f"Pressing {keys}" if keys else "Pressing key…"
+    if kind == "wait":
+        return "Waiting…"
+    return "Working…"
+
+
 class SkydiveAgent:
     """Fast vision + batched Win32 execution loop with instant physical interruption."""
 
@@ -38,14 +93,15 @@ class SkydiveAgent:
         self.capture = capture or ScreenCapture()
         self.driver, self.confirm = driver, confirm
         self.max_steps, self.timeout_s = max(1, int(max_steps)), max(5.0, float(timeout_s))
-        self._history: deque[dict[str, Any]] = deque(maxlen=8)
+        self._histories: dict[int, deque[dict[str, Any]]] = {}
 
     def run(
-        self, goal: str, *, should_abort: Callable[[], bool] | None = None, on_event: EventFn | None = None,
+        self, goal: str, *, chat_id: int = 0, should_abort: Callable[[], bool] | None = None, on_event: EventFn | None = None,
     ) -> RunReport:
         goal = (goal or "").strip()
         if not goal:
             return RunReport(False, "failed", "Empty request.")
+        history = self._histories.setdefault(chat_id, deque(maxlen=8))
         abort, emit = should_abort or (lambda: False), on_event or (lambda _k, _v: None)
         started, steps, total_actions = time.monotonic(), 0, 0
         deadline = started + self.timeout_s
@@ -59,21 +115,39 @@ class SkydiveAgent:
             if time.monotonic() >= deadline:
                 raise TimeoutError("Task reached its time budget.")
 
+        def finish(kind: str, reply: str) -> RunReport:
+            history.append({"role": "user", "content": [{"type": "input_text", "text": goal}]})
+            history.append({"role": "assistant", "content": [{"type": "output_text", "text": reply}]})
+            return RunReport(kind in {"done", "answer"}, kind, reply, steps, total_actions, time.monotonic() - started)
+
         try:
+            target = quick_launch(goal)
+            if target:
+                check_cancel()
+                name, url = target
+                steps = 1
+                action = {"kind": "open", "text": url, "label": f"Open {name}"}
+                reason = safety.check_batch([action], "")
+                if reason and (self.confirm is None or not self.confirm(reason, action["label"])):
+                    return RunReport(False, "ask", f"Confirmation required: {reason}", steps, 0, time.monotonic() - started)
+                emit("status", f"Opening {name}…")
+                check_cancel()
+                self.driver.launch(url)
+                total_actions = 1
+                return finish("done", f"Opening {name}.")
+
             for step in range(self.max_steps):
                 check_cancel()
                 steps = step + 1
                 frame, title = self.capture.grab(), self.driver.foreground_title()
-                emit("thinking", note or "Looking at your screen…")
+                emit("thinking", "Thinking…" if steps == 1 else "Checking screen…")
                 dec = self.client.decide(
-                    goal, frame.jpeg, window_title=title, history=list(self._history), note=note, should_abort=abort,
+                    goal, frame.jpeg, window_title=title, history=list(history), note=note, should_abort=abort,
                 )
                 kind, say, actions = dec["kind"], dec["say"], dec["actions"]
                 if kind in {"done", "answer", "ask"}:
                     reply = say or ("Done." if kind == "done" else "Need more details.")
-                    self._history.append({"role": "user", "content": [{"type": "input_text", "text": goal}]})
-                    self._history.append({"role": "assistant", "content": [{"type": "output_text", "text": reply}]})
-                    return RunReport(kind in {"done", "answer"}, kind, reply, steps, total_actions, time.monotonic() - started)
+                    return finish(kind, reply)
                 if not actions:
                     note = "Returned act with empty actions; act or return done/answer."
                     continue
@@ -97,8 +171,7 @@ class SkydiveAgent:
                 if not active_cu:
                     active_cu = True
                     emit("computer_use", True)
-                if say:
-                    emit("status", say)
+                emit("status", say or _action_caption(actions[0]))
 
                 opened, expected_cursor, before_hwnd = False, None, self.driver.foreground_hwnd()
                 for action in actions:

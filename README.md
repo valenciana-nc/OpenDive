@@ -1,40 +1,65 @@
-<div align="center">
-  <img src="assets/readme/helper-orb-purple.png" alt="OpenDive purple orb" width="104" height="104" />
-  <h1>OpenDive</h1>
-  <p><strong>Voice-first, Skydive-speed open-source Windows computer use.</strong></p>
-  <p>Powered by your ChatGPT subscription (<code>gpt-6.1-terra</code>) in ~1,000 lines of Python.</p>
-</div>
+# OpenDive
 
-## What makes it fast & reliable
+OpenDive is a Windows desktop assistant you can talk to or type to. Click the floating purple orb to ask a question, hold it to speak, or open the dashboard to switch conversations. The orb stays available when you close the dashboard.
 
-- **Voice-first by default:** Continuous hands-free VAD listening + hold-to-talk orb + instant barge-in speech. Works out of the box with native Windows SAPI speech (no API key needed) and upgrades automatically to `faster-whisper` / OpenAI Whisper + TTS when available.
-- **ChatGPT subscription OAuth:** Reuses `~/.codex/auth.json` or signs in with one click via browser PKCE OAuth (`gpt-6.1-terra`, `reasoning.effort="low"`, optional priority speed tier with automatic fallback).
-- **Skydive-style execution:** Action batching (e.g., `click → type → enter` in one turn), persistent `mss` fast JPEG capture (~10ms), pixel-delta settling (no blind sleeps, no 800ms UIA crawl, no redundant verifier round-trips), and live SSE streaming.
-- **Native Win32 `SendInput`:** Multi-DPI virtual-desktop coordinates, clipboard-free `KEYEVENTF_UNICODE` typing, reliable foreground focus, shell-free app/URL launching, and **instant physical mouse-takeover + `Esc` cancel**.
-- **Lean desktop UX:** Floating purple lava orb, breathing purple computer-use screen aura + banner, smooth ghost pointer, and CLI mode.
+![OpenDive dashboard with a chat sidebar, keyboard shortcuts and voice controls](assets/readme/dashboard.png)
+
+## How it works
+
+- **Local shortcuts** open supported websites such as YouTube directly in your default browser.
+- **Screen-aware tasks** send your request, a screenshot, the active window title and recent conversation context to the selected model. The agent can then use the mouse and keyboard or open an app. Press **Esc** to stop it.
+- **Voice input** supports local English transcription, Windows dictation and optional cloud transcription. Hands-free listening and spoken replies are off by default.
+
+OpenDive can act on your desktop. Review [the privacy and safety notes](SECURITY.md) before using it with sensitive information.
 
 ## Quick start
 
+Use Windows with Python 3.12 and Git. Run these commands in PowerShell.
+
+
 ```powershell
+git clone https://github.com/valenciana-nc/OpenDive.git
+Set-Location OpenDive
 py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 
-# Desktop floating orb + voice
+# Start the desktop app
 .\.venv\Scripts\pythonw.exe main.py
+```
 
-# Sign in via CLI (or right-click the orb / tray icon)
+Use **Add provider** to connect ChatGPT or configure an OpenAI-compatible API. OpenDive can also use existing Codex credentials. Model availability depends on your provider.
+
+### Optional command-line use
+
+```powershell
+# Sign in via the browser
 .\.venv\Scripts\python.exe main.py --login
 
 # One-shot CLI task
 .\.venv\Scripts\python.exe main.py "Open Notepad and type hello"
 ```
 
+## Fast local voice
+
+For English speech, install the optional CPU recognizer and its verified model once in this checkout.
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install faster-whisper==1.2.1
+.\.venv\Scripts\python.exe -m opendive.setup_voice
+```
+
+Restart OpenDive after installation. The app preloads the English model and Silero speech detector without turning on the microphone. Set `OPENDIVE_WHISPER_MODEL` to select a different model, such as multilingual `base`. Without the optional package, the existing API key or Windows dictation fallback still works.
+
+Simple requests such as “Open my YT” launch the known website in your default browser without sending a screenshot to the model. This also works for YouTube Music, Google, Gmail, Google Maps, Google Drive, GitHub and ChatGPT. Multi-step tasks still use the regular agent.
+
 ## Controls
 
-- **Speak directly** (when hands-free listening is on) or **hold the purple orb / `Ctrl+Shift+Space`** to talk.
+- **Hold the orb** or the **Hold to talk** button to speak. Turn on **Hands-free** to listen continuously.
+- **New chat** (`Ctrl+N`) starts a separate conversation. **Search chats** (`Ctrl+K`) searches the current session. Chats and drafts stay in memory until you quit OpenDive.
+- **Toggle the sidebar** with `Ctrl+B`. Use the moon or sun at the bottom to change the theme.
 - **Click the orb** (or tap `Ctrl+Shift+Space`) to type a command.
 - **Move your mouse** or press **`Esc`** at any time to immediately take back control.
-- **Right-click the orb or tray icon** to sign in, toggle hands-free voice, mute, or quit.
+- **Right-click the orb** to sign in, toggle hands-free voice, mute, or quit. Closing the dashboard keeps the orb running.
 
 ## Verification
 
@@ -43,3 +68,7 @@ py -3.12 -m venv .venv
 $env:QT_QPA_PLATFORM = "offscreen"
 .\.venv\Scripts\python.exe -m pytest tests -q
 ```
+
+## License
+
+OpenDive is released under the [MIT License](LICENSE).

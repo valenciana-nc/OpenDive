@@ -4,9 +4,9 @@ from __future__ import annotations
 import unittest
 from unittest.mock import patch
 
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import QObject, Qt
 from PyQt6.QtGui import QImage, QPainter
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtWidgets import QApplication, QPushButton, QStyleOptionButton, QLabel, QLineEdit
 
 import main as app_main
 from opendive.agent import RunReport
@@ -61,6 +61,130 @@ class OpenDiveUiTests(unittest.TestCase):
         finally:
             orb.close()
             orb.deleteLater()
+
+    def test_floating_orb_live_thought_bubble(self) -> None:
+        orb = FloatingOrb()
+        orb.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+        orb.show()
+        try:
+            orb.move(300, 12)
+            center_before = orb.x() + orb.width() // 2
+            orb.set_state(FloatingOrb.THINKING)
+            orb.set_status_text("Opening YouTube")
+            self.assertEqual(orb._status_text, "Opening YouTube")
+            self.assertGreaterEqual(orb.width(), FloatingOrb.W_CLOSED)
+            self.assertLessEqual(abs((orb.x() + orb.width() // 2) - center_before), 1)
+            self.assertEqual(orb._hit_zone(orb._play_btn_center()), "bubble")
+            img = orb.grab().toImage()
+            bc = orb._play_btn_center()
+            self.assertGreater(img.pixelColor(int(bc.x()), int(bc.y())).alpha(), 200)
+
+            orb.set_state(FloatingOrb.IDLE)
+            orb.set_status_text("")
+            self.assertEqual(orb.width(), FloatingOrb.W_CLOSED)
+            self.assertEqual(orb.x() + orb.width() // 2, center_before)
+        finally:
+            orb.close()
+            orb.deleteLater()
+
+    def test_lava_moves_and_loops(self) -> None:
+        def render(t):
+            img = QImage(96, 96, QImage.Format.Format_ARGB32_Premultiplied)
+            img.fill(Qt.GlobalColor.transparent)
+            painter = QPainter(img)
+            paint_orb(painter, img.rect().toRectF(), t)
+            painter.end()
+            return img
+
+        self.assertNotEqual(render(0), render(2))
+        self.assertEqual(render(0), render(12))
+
+    def test_quick_bar_at_right_edge_restores_orb_and_keeps_draft(self) -> None:
+        orb = FloatingOrb()
+        orb.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+        orb.show()
+        try:
+            bounds = orb.screen().availableGeometry()
+            orb.move(bounds.right() - orb.width(), bounds.top() + 20)
+            original = orb.pos()
+            orb.toggle_chat(True)
+            self.assertLessEqual(orb.frameGeometry().right(), bounds.right())
+            self.assertTrue(orb._listen.isVisible())
+            orb._input.setText("draft")
+            orb.toggle_chat(False)
+            self.assertEqual(orb.pos(), original)
+            orb.toggle_chat(True)
+            self.assertEqual(orb._input.text(), "draft")
+            messages = []
+            orb.chat_submitted.connect(messages.append)
+            orb._send.click()
+            self.assertEqual(messages, ["draft"])
+        finally:
+            orb.close()
+            orb.deleteLater()
+
+    def test_chat_search_drafts_and_busy_state(self) -> None:
+        win = OpenDiveWindow(model_name="test")
+        try:
+            win.add_message("user", "Make a note")
+            win.add_message("assistant", "Opened Notepad")
+            win._input.setText("unfinished")
+            win.new_chat()
+            self.assertEqual(win._input.text(), "")
+            self.assertIsNotNone(win._welcome)
+            win.add_message("user", "Second task")
+            win.set_state("thinking")
+            win.new_chat()
+            self.assertEqual(win.chat_id, 1)
+            win.set_state("idle")
+            win._find_chat()
+            win._search.setText("NOTEPAD")
+            self.assertEqual(win._list.count(), 1)
+            win._open_first_result()
+            self.assertEqual(win.chat_id, 0)
+            self.assertEqual(win._input.text(), "unfinished")
+            self.assertEqual(win._list.count(), 2)
+            self.assertIsNone(win._welcome)
+        finally:
+            win.deleteLater()
+
+    def test_dashboard_text_and_no_embedded_orb(self) -> None:
+        win = OpenDiveWindow(model_name="test")
+        try:
+            self.assertFalse(any(type(w).__name__ == "MiniOrb" for w in win.findChildren(QObject)))
+            for dark in (False, True):
+                win.set_dark_mode(dark)
+                texts = [label.text() for label in win.findChildren(QLabel)]
+                texts.extend(edit.placeholderText() for edit in win.findChildren(QLineEdit))
+                for btn in win.findChildren(QPushButton):
+                    option = QStyleOptionButton()
+                    btn.initStyleOption(option)
+                    self.assertEqual(option.text, btn.text())
+                    texts.append(option.text)
+                self.assertIn("New chat", texts)
+                self.assertIn("Hold to talk", texts)
+                for text in texts:
+                    self.assertNotRegex(text, r"[\u00c2\u00c3\u00e2\ufffd]")
+        finally:
+            win.deleteLater()
+
+    def test_long_reply_wraps_in_compact_layout(self) -> None:
+        win = OpenDiveWindow(model_name="test")
+        win.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+        win.resize(540, 440)
+        win.show()
+        try:
+            self.assertTrue(win._sidebar.isHidden())
+            win._toggle_sidebar()
+            win.add_message("assistant", "longfilename" * 80)
+            for _ in range(4):
+                self.app.processEvents()
+            self.assertLessEqual(win._feed_host.width(), win._scroll.viewport().width())
+            self.assertGreater(win._scroll.verticalScrollBar().maximum(), 0)
+            self.assertTrue(win._intro.isHidden())
+        finally:
+            win.hide()
+            win.deleteLater()
 
     def test_status_pill_updates_and_hides_on_empty(self) -> None:
         orb = FloatingOrb()

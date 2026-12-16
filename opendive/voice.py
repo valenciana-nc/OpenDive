@@ -13,7 +13,7 @@ from typing import Callable
 import numpy as np
 import requests
 
-from . import env
+from . import ROOT, env
 
 log = logging.getLogger("opendive.voice")
 
@@ -25,7 +25,9 @@ try:
 except (ImportError, OSError):
     sd = None
 
+_LOCAL_ENGLISH = ROOT / "data" / "whisper" / "tiny.en"
 _whisper_model = None
+_vad_session = None
 _whisper_lock = threading.Lock()
 
 
@@ -45,8 +47,33 @@ def _load_local_whisper():
         if _whisper_model is not None:
             return _whisper_model
         from faster_whisper import WhisperModel
-        _whisper_model = WhisperModel(env("OPENDIVE_WHISPER_MODEL", "base"), device="cpu", compute_type="int8")
+        model = env("OPENDIVE_WHISPER_MODEL")
+        if not model:
+            model = str(_LOCAL_ENGLISH) if (_LOCAL_ENGLISH / "model.bin").is_file() else "base"
+        _whisper_model = WhisperModel(model, device="cpu", compute_type="int8", cpu_threads=4)
         return _whisper_model
+
+
+def warm_up_voice() -> None:
+    """Load installed weights in the background, without opening the microphone."""
+    global _vad_session
+    try:
+        from faster_whisper.vad import get_vad_model
+        session = get_vad_model().session
+        if {i.name for i in session.get_inputs()} == {"input", "h", "c"}:
+            _vad_session = session
+    except ImportError:
+        return
+    except Exception as exc:
+        log.warning("Using energy-based speech detection: %s", exc)
+    if not (_LOCAL_ENGLISH / "model.bin").is_file() or env("OPENDIVE_WHISPER_MODEL"):
+        return
+    try:
+        _load_local_whisper()
+    except ImportError:
+        pass
+    except Exception as exc:
+        log.warning("Could not preload offline speech recognition: %s", exc)
 
 
 def _transcribe_windows_sapi(wav_bytes: bytes) -> str:
@@ -84,14 +111,32 @@ def _transcribe_windows_sapi(wav_bytes: bytes) -> str:
 
 def transcribe_wav(wav_bytes: bytes) -> str:
     """Transcribe 16 kHz mono WAV via faster-whisper -> OpenAI Whisper -> Windows SAPI."""
-    # 1. Local faster-whisper if installed
+    with wave.open(io.BytesIO(wav_bytes), "rb") as wav:
+        pcm = wav.readframes(wav.getnframes())
+    audio = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
+    if audio.size < SAMPLE_RATE // 10 or np.max(np.abs(audio)) < .003:
+        return ""
     try:
         model = _load_local_whisper()
-        with wave.open(io.BytesIO(wav_bytes), "rb") as wav:
-            pcm = wav.readframes(wav.getnframes())
-        audio = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
-        segments, _ = model.transcribe(audio, beam_size=1)
-        return "".join(s.text for s in segments).strip()
+        # Bias spellings only. A complete command as a prompt can be hallucinated on noise.
+        vocabulary = "YouTube, YT, Google, Gmail, Notepad, Chrome, Downloads." if not model.model.is_multilingual else None
+        started = time.perf_counter()
+        if _vad_session is not None:
+            # Push-to-talk can contain only a key click or background sound.
+            detector = _SpeechDetector()
+            for start in range(0, len(audio) - BLOCK_SAMPLES + 1, BLOCK_SAMPLES):
+                prob = detector.probability(audio[start:start + BLOCK_SAMPLES])
+                if prob is None or prob > .40:
+                    break
+            else:
+                return ""
+        segments, _ = model.transcribe(
+            audio, beam_size=1, temperature=0.0, without_timestamps=True,
+            condition_on_previous_text=False, initial_prompt=vocabulary,
+        )
+        text = "".join(seg.text for seg in segments if seg.no_speech_prob < .6 and seg.avg_logprob > -1.0)
+        log.info("Offline transcription %.0f ms", (time.perf_counter() - started) * 1000)
+        return text.strip()
     except ImportError:
         pass
     except Exception as exc:
@@ -118,6 +163,33 @@ def transcribe_wav(wav_bytes: bytes) -> str:
     raise RuntimeError("No speech recognized. Install faster-whisper or set OPENAI_API_KEY for higher accuracy.")
 
 
+class _SpeechDetector:
+    """Run one Silero v6 frame at a time, sharing weights but never recurrent state."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self._h = self._c = np.zeros((1, 1, 128), dtype=np.float32)
+        self._input = np.zeros((1, 64 + BLOCK_SAMPLES), dtype=np.float32)
+
+    def probability(self, samples: np.ndarray) -> float | None:
+        global _vad_session
+        if _vad_session is None or samples.size != BLOCK_SAMPLES:
+            return None
+        self._input[0, 64:] = samples.ravel()
+        try:
+            scores, self._h, self._c = _vad_session.run(
+                None, {"input": self._input, "h": self._h, "c": self._c}
+            )
+        except Exception:
+            # Keep the microphone usable if the installed VAD model is incompatible.
+            _vad_session = None
+            return None
+        self._input[0, :64] = self._input[0, -64:]
+        return float(scores.item())
+
+
 class VoiceListener:
     """Continuous hands-free VAD + push-to-talk microphone listener."""
 
@@ -126,16 +198,20 @@ class VoiceListener:
         on_utterance: Callable[[bytes], None],
         *,
         on_speech_start: Callable[[], None] | None = None,
-        threshold: float = 0.022,
-        silence_s: float = 0.5,
-        min_speech_s: float = 0.25,
+        threshold: float | None = None,
+        silence_s: float = 0.256,
+        min_speech_s: float = 0.128,
     ) -> None:
         self._on_utterance = on_utterance
         self._on_speech_start = on_speech_start or (lambda: None)
         self.threshold = threshold
-        self.silence_frames = max(1, int(silence_s * SAMPLE_RATE / BLOCK_SAMPLES))
-        self.min_frames = max(1, int(min_speech_s * SAMPLE_RATE / BLOCK_SAMPLES))
+        self._detector = _SpeechDetector()
+        self._noise = .002
+        self._voiced = 0
+        self.silence_frames = max(1, round(silence_s * SAMPLE_RATE / BLOCK_SAMPLES))
+        self.min_frames = max(1, round(min_speech_s * SAMPLE_RATE / BLOCK_SAMPLES))
         self._lock = threading.Lock()
+        self._device_lock = threading.Lock()
         self._stream = None
         self._hands_free = False
         self._paused = False
@@ -149,24 +225,31 @@ class VoiceListener:
     def available(self) -> bool:
         return sd is not None
 
+    def _reset_detection(self) -> None:
+        self._detector.reset()
+        self._pre_roll.clear()
+        self._vad_buf.clear()
+        self._speaking = False
+        self._quiet_count = self._voiced = 0
+
     def set_hands_free(self, enabled: bool) -> bool:
         if sd is None:
             return False
         with self._lock:
             self._hands_free = bool(enabled)
-            self._vad_buf.clear()
-            self._speaking = False
-            self._quiet_count = 0
-        self._sync_stream()
+            self._reset_detection()
+        try:
+            self._sync_stream()
+        except Exception:
+            with self._lock:
+                self._hands_free = False
+            raise
         return self._hands_free
 
     def set_paused(self, paused: bool) -> None:
         with self._lock:
             self._paused = bool(paused)
-            if self._paused:
-                self._vad_buf.clear()
-                self._speaking = False
-                self._quiet_count = 0
+            self._reset_detection()
 
     def start_ptt(self) -> bool:
         if sd is None:
@@ -174,7 +257,13 @@ class VoiceListener:
         with self._lock:
             self._ptt_active = True
             self._ptt_buf.clear()
-        self._sync_stream()
+            self._reset_detection()
+        try:
+            self._sync_stream()
+        except Exception:
+            with self._lock:
+                self._ptt_active = False
+            raise
         return True
 
     def stop_ptt(self) -> bytes | None:
@@ -198,13 +287,17 @@ class VoiceListener:
         with self._lock:
             self._hands_free = False
             self._ptt_active = False
+            self._ptt_buf.clear()
+            self._reset_detection()
         self._sync_stream()
 
     def _sync_stream(self) -> None:
         if sd is None:
             return
-        with self._lock:
-            need = self._hands_free or self._ptt_active
+        # PortAudio stop waits for the callback. Never hold the callback lock here.
+        with self._device_lock:
+            with self._lock:
+                need = self._hands_free or self._ptt_active
             stream = self._stream
             if need and stream is None:
                 s = sd.InputStream(
@@ -226,7 +319,7 @@ class VoiceListener:
 
     def _on_audio(self, indata: np.ndarray, _frames, _time_info, _status) -> None:
         raw = indata.tobytes()
-        rms = float(np.sqrt(np.mean((indata.astype(np.float32) / 32768.0) ** 2)))
+        samples = indata.astype(np.float32) / 32768.0
         emit_wav: bytes | None = None
         started_speech = False
         with self._lock:
@@ -234,26 +327,39 @@ class VoiceListener:
                 self._ptt_buf.append(raw)
                 return
             if not self._hands_free or self._paused:
-                self._pre_roll.append(raw)
                 return
-            if rms >= self.threshold:
-                if not self._speaking:
-                    self._speaking = True
-                    started_speech = True
-                    self._vad_buf = list(self._pre_roll)
-                self._vad_buf.append(raw)
-                self._quiet_count = 0
-            elif self._speaking:
-                self._vad_buf.append(raw)
-                self._quiet_count += 1
-                if self._quiet_count >= self.silence_frames:
-                    if len(self._vad_buf) >= self.min_frames + self.silence_frames:
-                        emit_wav = pcm16_to_wav(b"".join(self._vad_buf))
-                    self._vad_buf.clear()
-                    self._speaking = False
-                    self._quiet_count = 0
+            # Adapt to the room during quiet frames. Keep soft final consonants
+            # once the speaker has crossed the higher onset threshold.
+            score = self._detector.probability(samples) if self.threshold is None else None
+            if score is not None:
+                voiced = score >= (.22 if self._speaking else .45)
             else:
+                rms = float(np.sqrt(np.mean(samples ** 2)))
+                onset = self.threshold if self.threshold is not None else max(.004, self._noise * 3)
+                voiced = rms >= (onset * .60 if self._speaking else onset)
+                if not self._speaking and not voiced:
+                    self._noise = .94 * self._noise + .06 * rms
+            if not self._speaking:
                 self._pre_roll.append(raw)
+                if not voiced:
+                    return
+                self._speaking = True
+                self._vad_buf = list(self._pre_roll)
+                self._pre_roll.clear()
+            else:
+                self._vad_buf.append(raw)
+
+            if voiced:
+                self._voiced += 1
+                started_speech = self._voiced == self.min_frames
+                self._quiet_count = 0
+            else:
+                self._quiet_count += 1
+            if self._quiet_count >= self.silence_frames or len(self._vad_buf) >= 30 * SAMPLE_RATE // BLOCK_SAMPLES:
+                # Count only voiced frames, not pre-roll or trailing silence.
+                if self._voiced >= self.min_frames:
+                    emit_wav = pcm16_to_wav(b"".join(self._vad_buf))
+                self._reset_detection()
         if started_speech:
             self._on_speech_start()
         if emit_wav is not None:

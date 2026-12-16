@@ -16,7 +16,7 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 
 from opendive import DEFAULT_MODEL, auth, capture, safety, voice, win32_input
-from opendive.agent import SkydiveAgent
+from opendive.agent import SkydiveAgent, quick_launch
 from opendive.client import STEP_SCHEMA, CancelledError, ClientError, CodexClient, _parse_step, _read_sse_text
 
 
@@ -312,6 +312,54 @@ class _FakeCapture:
 
 
 class AgentTests(unittest.TestCase):
+    def test_common_launch_skips_screen_and_model_and_keeps_history(self) -> None:
+        driver, client, screen = _FakeDriver(), MagicMock(), MagicMock()
+        agent = SkydiveAgent(client=client, capture=screen, driver=driver)
+        events = []
+        for phrase in ("open my yt", "Open YouTube.", "Open my Y T!", "Could you open YouTube please?",
+                       "Hey OpenDive, open you tube", "go to youtube.com"):
+            report = agent.run(phrase, on_event=lambda k, v: events.append((k, v)))
+            self.assertTrue(report.ok)
+            self.assertEqual(report.actions, 1)
+        self.assertEqual(driver.calls, [("open", "https://www.youtube.com/")] * 6)
+        self.assertIn(("status", "Opening YouTube…"), events)
+        screen.grab.assert_not_called()
+        client.decide.assert_not_called()
+        client.decide.return_value = {"kind": "answer", "say": "OK", "actions": []}
+        agent.run("What did you just open?")
+        self.assertEqual(client.decide.call_args.kwargs["history"][-2]["content"][0]["text"], "go to youtube.com")
+
+    def test_quick_launch_is_strict_and_cancellable(self) -> None:
+        for phrase in ("Do not open YouTube", "Open YT and search for music", "open youtube.com.evil",
+                       "Open YouTube; delete", "Why did you open YouTube?", "launch cmd.exe", "open my white tea"):
+            self.assertIsNone(quick_launch(phrase))
+        driver = _FakeDriver()
+        agent = SkydiveAgent(client=MagicMock(), capture=MagicMock(), driver=driver)
+        self.assertEqual(agent.run("Open YouTube", should_abort=lambda: True).status, "cancelled")
+        with patch.object(safety, "check_batch", return_value="Ask first"):
+            self.assertEqual(agent.run("Open YouTube").status, "ask")
+        self.assertEqual(driver.calls, [])
+
+    def test_launch_error_never_claims_success(self) -> None:
+        driver = MagicMock()
+        driver.launch.side_effect = RuntimeError("Browser unavailable")
+        agent = SkydiveAgent(client=MagicMock(), capture=MagicMock(), driver=driver)
+        with self.assertLogs("opendive.agent", level="ERROR"):
+            result = agent.run("Open YouTube")
+        self.assertFalse(result.ok)
+        self.assertIn("Browser unavailable", result.reply)
+
+    def test_chat_histories_stay_separate(self) -> None:
+        client = MagicMock()
+        client.decide.return_value = {"kind": "answer", "say": "OK", "actions": []}
+        agent = SkydiveAgent(client=client, capture=_FakeCapture(), driver=_FakeDriver())
+        agent.run("First chat", chat_id=0)
+        agent.run("Second chat", chat_id=1)
+        self.assertEqual(client.decide.call_args.kwargs["history"], [])
+        agent.run("Follow up", chat_id=0)
+        context = client.decide.call_args.kwargs["history"]
+        self.assertEqual([turn["content"][0]["text"] for turn in context], ["First chat", "OK"])
+
     def test_ordinary_question_answers_in_one_turn_with_no_actions(self) -> None:
         client = MagicMock()
         client.decide.return_value = {"kind": "answer", "say": "It is 4.", "actions": []}
@@ -402,6 +450,49 @@ class AgentTests(unittest.TestCase):
 
 
 class VoiceTests(unittest.TestCase):
+    def test_silence_and_clicks_do_not_trigger_commands(self) -> None:
+        quiet = np.zeros((voice.BLOCK_SAMPLES, 1), dtype=np.int16)
+        with patch.object(voice, "_load_local_whisper") as model:
+            self.assertEqual(voice.transcribe_wav(voice.pcm16_to_wav(quiet.tobytes() * 20)), "")
+            model.assert_not_called()
+        received, began = MagicMock(), MagicMock()
+        listener = voice.VoiceListener(received, on_speech_start=began, threshold=.01)
+        listener._hands_free = True
+        for frame in [quiet] * 10 + [quiet + 5000] + [quiet] * 10:
+            listener._on_audio(frame, len(frame), None, None)
+        received.assert_not_called()
+        began.assert_not_called()
+        self.assertFalse(listener._speaking)
+
+    def test_low_volume_speech_ends_after_eight_quiet_frames(self) -> None:
+        done = threading.Event()
+        listener = voice.VoiceListener(lambda wav: done.set())
+        listener._hands_free = True
+        quiet = np.zeros((voice.BLOCK_SAMPLES, 1), dtype=np.int16)
+        with patch.object(voice, "_vad_session", None):
+            for frame in [quiet] * 8 + [quiet + 340] * 9 + [quiet] * 7:
+                listener._on_audio(frame, len(frame), None, None)
+            self.assertTrue(listener._speaking)
+            listener._on_audio(quiet, len(quiet), None, None)
+        self.assertTrue(done.wait(1))
+        self.assertFalse(listener._speaking)
+
+    def test_ptt_shutdown_does_not_block_audio_callback(self) -> None:
+        with patch.object(voice, "sd") as sd:
+            listener = voice.VoiceListener(lambda wav: None)
+            states = []
+            sd.InputStream.return_value.stop.side_effect = lambda: states.append(listener._lock.locked())
+            self.assertTrue(listener.start_ptt())
+            loud = np.full((voice.BLOCK_SAMPLES, 1), 1000, dtype=np.int16)
+            for _ in range(7):
+                listener._on_audio(loud, len(loud), None, None)
+            self.assertTrue(listener.stop_ptt().startswith(b"RIFF"))
+            self.assertEqual(states, [False])
+            sd.InputStream.return_value.start.side_effect = RuntimeError("Mic busy")
+            with self.assertRaises(RuntimeError):
+                listener.start_ptt()
+            self.assertFalse(listener._ptt_active)
+
     def test_pcm16_to_wav_roundtrip(self) -> None:
         pcm = np.zeros(1600, dtype="<i2").tobytes()
         wav = voice.pcm16_to_wav(pcm)
