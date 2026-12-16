@@ -6,13 +6,17 @@
 
 Talk to your Windows desktop or type a request. Hold the purple orb to speak, click it to type, or use the **OpenDive** button beneath it to toggle hands-free listening.
 
-## Start on Windows
+## Install on Windows 10 or 11 (x64)
 
-1. [Download OpenDive for Windows x64](https://github.com/valenciana-nc/OpenDive/archive/refs/heads/main.zip) and choose **Extract All**. Pick a writable folder.
-2. Double-click **OpenDive.cmd** in the extracted folder. The first launch needs internet to install a private copy of Python, the app dependencies and the English speech model. Keep the setup window open until OpenDive starts.
+**[Download OpenDiveSetup-x64.exe](https://github.com/valenciana-nc/OpenDive/releases/latest/download/OpenDiveSetup-x64.exe)** · [Release notes and SHA-256](https://github.com/valenciana-nc/OpenDive/releases/latest)
+
+1. Run the installer. It installs OpenDive for your Windows account and offers a desktop shortcut. This build is unsigned, so Windows may show a publisher warning.
+2. Choose **Launch OpenDive** at the end of setup, or open **OpenDive** from the Start menu.
 3. Hold the orb, say **“Open my YouTube”**, and release. This shortcut needs no account or API key. For screen-aware tasks, choose **Add provider** to sign in with ChatGPT or use an OpenAI-compatible API.
 
-Run **OpenDive.cmd** again to reopen the app. It reuses the files in the local `data` folder. No separate Git, Python or Whisper installation is required. Local English transcription works offline after setup. Websites and remote model requests still need a connection.
+The installer includes Python, the app dependencies and the English speech model. Local English transcription works offline from the first launch. Websites and remote model requests still need a connection.
+
+To update, quit OpenDive from the orb menu and run the latest installer. To uninstall, open **Settings → Apps** and select **OpenDive**.
 
 ## How it works
 
@@ -24,7 +28,7 @@ OpenDive can act on your desktop. Review [the privacy and safety notes](SECURITY
 
 ## Voice and providers
 
-The launcher verifies the Python 3.12.10 archive from NuGet and the four [Whisper tiny.en model files](https://huggingface.co/Systran/faster-whisper-tiny.en) against pinned SHA-256 checksums. The app uses faster-whisper on the CPU and Silero for speech detection. Run `OpenDive.cmd --setup-only` in a terminal to check the installation without starting the app. If a voice file is missing or damaged, rerun the launcher with internet access to repair it.
+The installer build verifies the Python 3.12.10 archive from NuGet and the four [Whisper tiny.en model files](https://huggingface.co/Systran/faster-whisper-tiny.en) against pinned SHA-256 checksums. The app uses faster-whisper on the CPU and Silero for speech detection. To repair missing files, quit OpenDive and run the installer again.
 
 The default English model recognizes phrases such as “Open my YT”. YouTube Music, Google, Gmail, Google Maps, Google Drive, GitHub and ChatGPT also have local launch shortcuts. More complex requests use your configured provider. OpenDive can also use existing Codex credentials. Model availability depends on your account.
 
@@ -41,7 +45,11 @@ To select a different speech model, set `OPENDIVE_WHISPER_MODEL` in `.env`. Name
 
 ## Developer setup
 
-For a source checkout, use Git and Python 3.12 on Windows. Run in PowerShell.
+For a portable source checkout, run `OpenDive.cmd` in the project folder with internet access. It downloads a private runtime and speech model on first use. Run `OpenDive.cmd --setup-only` to prepare or repair it without opening the app.
+
+To build the installer from a clean checkout, install Python 3.12 and Inno Setup 6 (per-user or on PATH), then run `py -3.12 installer/build.py 0.1.0` in PowerShell. The executable and SHA-256 file are written to `dist`. See [third-party components](installer/THIRD-PARTY.md) for package sources.
+
+For development, use Git and Python 3.12 on Windows. Run in PowerShell.
 
 ```powershell
 git clone https://github.com/valenciana-nc/OpenDive.git

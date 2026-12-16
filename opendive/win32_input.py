@@ -355,6 +355,9 @@ def setup_windows_app(root: Path, icon_path: Path) -> list[Path]:
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_USER_MODEL_ID)
     except Exception:
         pass
+    # The installer owns these shortcuts and honors the desktop shortcut preference.
+    if (root / "OpenDive.exe").is_file():
+        return []
     try:
         import pythoncom
         from win32com.propsys import propsys, pscon

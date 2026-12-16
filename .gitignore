@@ -18,3 +18,4 @@ scratch/*.lnk
 scratch/*.png
 scratch/__pycache__/
 desktop.ini
+dist/

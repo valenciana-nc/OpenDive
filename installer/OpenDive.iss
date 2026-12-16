@@ -1,0 +1,37 @@
+[Setup]
+AppId={{8B334C83-516F-403E-A398-45B36463079D}
+AppName=OpenDive
+AppVersion={#Version}
+VersionInfoVersion={#Version}.0
+AppPublisher=OpenDive contributors
+AppPublisherURL=https://github.com/valenciana-nc/OpenDive
+AppSupportURL=https://github.com/valenciana-nc/OpenDive/issues
+AppUpdatesURL=https://github.com/valenciana-nc/OpenDive/releases
+DefaultDirName={localappdata}\Programs\OpenDive
+DefaultGroupName=OpenDive
+DisableProgramGroupPage=yes
+AllowNoIcons=yes
+PrivilegesRequired=lowest
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+MinVersion=10.0
+WizardStyle=modern
+SetupIconFile={#Payload}\assets\opendive_logo.ico
+UninstallDisplayIcon={app}\OpenDive.exe
+OutputBaseFilename=OpenDiveSetup-x64
+Compression=lzma2/fast
+SolidCompression=yes
+RestartApplications=no
+
+[Tasks]
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+
+[Files]
+Source: "{#Payload}\*"; DestDir: "{app}"; Excludes: "__pycache__\*,*.pyc,*.pyo"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+[Icons]
+Name: "{group}\OpenDive"; Filename: "{app}\OpenDive.exe"; WorkingDir: "{app}"; AppUserModelID: "OpenDive.Desktop"
+Name: "{autodesktop}\OpenDive"; Filename: "{app}\OpenDive.exe"; WorkingDir: "{app}"; Tasks: desktopicon; AppUserModelID: "OpenDive.Desktop"
+
+[Run]
+Filename: "{app}\OpenDive.exe"; Description: "Launch OpenDive"; Flags: nowait postinstall skipifsilent
