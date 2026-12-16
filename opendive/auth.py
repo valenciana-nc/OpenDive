@@ -1,0 +1,238 @@
+"""ChatGPT/Codex subscription OAuth (PKCE) with keyring and ~/.codex/auth.json support."""
+from __future__ import annotations
+
+import base64
+import hashlib
+import html
+import json
+import logging
+import math
+import secrets
+import threading
+import time
+import urllib.parse
+import webbrowser
+from dataclasses import asdict, dataclass
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+import keyring
+import requests
+
+log = logging.getLogger("opendive.auth")
+
+CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
+AUTHORIZE_URL = "https://auth.openai.com/oauth/authorize"
+TOKEN_URL = "https://auth.openai.com/oauth/token"
+REDIRECT_HOST = "127.0.0.1"
+REDIRECT_PORT = 1455
+REDIRECT_PATH = "/auth/callback"
+REDIRECT_URI = f"http://{REDIRECT_HOST}:{REDIRECT_PORT}{REDIRECT_PATH}"
+SCOPES = "openid profile email offline_access"
+REFRESH_LEEWAY_SEC = 300
+KEYRING_SERVICE = "Helper"
+KEYRING_USER = "openai-codex"
+CODEX_AUTH_PATH = Path.home() / ".codex" / "auth.json"
+
+_lock = threading.Lock()
+
+
+class AuthError(RuntimeError):
+    pass
+
+
+class NotSignedIn(AuthError):
+    pass
+
+
+@dataclass(frozen=True)
+class TokenSet:
+    access_token: str
+    refresh_token: str
+    id_token: str
+    expires_at: float
+    account_id: str | None = None
+
+
+def _decode_jwt(jwt: str) -> dict | None:
+    try:
+        _, payload, _ = jwt.split(".")
+        data = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+        return data if isinstance(data, dict) else None
+    except (ValueError, json.JSONDecodeError):
+        return None
+
+
+def _account_id(id_token: str) -> str | None:
+    claims = _decode_jwt(id_token) or {}
+    auth_claim = claims.get("https://api.openai.com/auth")
+    if isinstance(auth_claim, dict):
+        val = auth_claim.get("chatgpt_account_id") or auth_claim.get("chatgpt_user_id")
+        return val if isinstance(val, str) and val else None
+    return None
+
+
+def save_tokens(tokens: TokenSet) -> None:
+    keyring.set_password(KEYRING_SERVICE, KEYRING_USER, json.dumps(asdict(tokens)))
+
+
+def load_tokens() -> TokenSet | None:
+    try:
+        raw = keyring.get_password(KEYRING_SERVICE, KEYRING_USER)
+        if raw:
+            return TokenSet(**json.loads(raw))
+    except Exception as exc:
+        log.debug("Keyring token unavailable: %s", exc)
+    return _load_codex_cli_tokens(CODEX_AUTH_PATH)
+
+
+def _load_codex_cli_tokens(path: Path) -> TokenSet | None:
+    if not path.exists():
+        return None
+    try:
+        tokens = json.loads(path.read_text(encoding="utf-8")).get("tokens")
+    except (OSError, ValueError):
+        return None
+    if not isinstance(tokens, dict) or not tokens.get("access_token"):
+        return None
+    access = str(tokens["access_token"])
+    id_token = str(tokens.get("id_token") or "")
+    exp = (_decode_jwt(access) or {}).get("exp")
+    expires_at = float(exp) if isinstance(exp, (int, float)) else time.time() + 3600
+    acct = tokens.get("account_id")
+    if not isinstance(acct, str) or not acct:
+        acct = _account_id(id_token)
+    return TokenSet(access, str(tokens.get("refresh_token") or ""), id_token, expires_at, acct)
+
+
+def sign_out() -> None:
+    try:
+        keyring.delete_password(KEYRING_SERVICE, KEYRING_USER)
+    except Exception:
+        pass
+
+
+def is_signed_in() -> bool:
+    return load_tokens() is not None
+
+
+def account_email() -> str | None:
+    tokens = load_tokens()
+    claims = _decode_jwt(tokens.id_token) if tokens and tokens.id_token else None
+    if isinstance(claims, dict):
+        return claims.get("email") or claims.get("preferred_username")
+    return None
+
+
+def _post_token(data: dict[str, str], *, action: str, clear_on_auth_error: bool = False) -> TokenSet:
+    try:
+        resp = requests.post(TOKEN_URL, data=data, timeout=30)
+    except requests.RequestException as exc:
+        raise AuthError(f"{action} could not reach OpenAI auth: {exc}") from exc
+    if resp.status_code != 200:
+        if clear_on_auth_error and resp.status_code in {400, 401, 403}:
+            sign_out()
+            raise AuthError("Your ChatGPT sign-in expired. Please sign in again.")
+        raise AuthError(f"{action} failed (HTTP {resp.status_code}).")
+    try:
+        payload = resp.json()
+    except ValueError as exc:
+        raise AuthError(f"{action} returned invalid JSON.") from exc
+    if not isinstance(payload, dict):
+        raise AuthError("Token response was not an object.")
+    access = payload.get("access_token")
+    if not isinstance(access, str) or not access.strip():
+        raise AuthError("Token response missing access_token.")
+    try:
+        expires_in = float(payload.get("expires_in", 3600))
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise AuthError("Invalid expires_in.") from exc
+    if not math.isfinite(expires_in) or expires_in <= 0:
+        raise AuthError("Invalid expires_in.")
+    refresh = payload.get("refresh_token") if isinstance(payload.get("refresh_token"), str) else data.get("refresh_token", "")
+    id_token = payload.get("id_token") if isinstance(payload.get("id_token"), str) else ""
+    return TokenSet(access, refresh, id_token, time.time() + expires_in, _account_id(id_token) if id_token else None)
+
+
+def get_credentials(*, force_refresh: bool = False) -> tuple[str, str | None]:
+    tokens = load_tokens()
+    if tokens is None:
+        raise NotSignedIn("Not signed in. Right-click the orb or run `python main.py --login` to sign in with ChatGPT.")
+    if not force_refresh and tokens.expires_at - time.time() >= REFRESH_LEEWAY_SEC:
+        return tokens.access_token, tokens.account_id
+    with _lock:
+        current = load_tokens() or tokens
+        if not force_refresh and current.expires_at - time.time() >= REFRESH_LEEWAY_SEC:
+            return current.access_token, current.account_id
+        if not current.refresh_token:
+            sign_out()
+            raise AuthError("Your ChatGPT sign-in expired. Please sign in again.")
+        refreshed = _post_token(
+            {"grant_type": "refresh_token", "client_id": CLIENT_ID, "refresh_token": current.refresh_token, "scope": SCOPES},
+            action="Token refresh",
+            clear_on_auth_error=True,
+        )
+        save_tokens(refreshed)
+        return refreshed.access_token, refreshed.account_id
+
+
+def login(timeout: float = 180.0) -> TokenSet:
+    verifier = secrets.token_urlsafe(64)[:128]
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
+    state = secrets.token_urlsafe(24)
+    result: dict[str, str] = {}
+    done = threading.Event()
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            parsed = urllib.parse.urlparse(self.path)
+            if parsed.path != REDIRECT_PATH:
+                self.send_response(404)
+                self.end_headers()
+                return
+            params = dict(urllib.parse.parse_qsl(parsed.query))
+            result.update(params)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            if "error" in params:
+                msg = html.escape(str(params.get("error_description", params["error"])))
+                body = f"<h1>Sign-in failed</h1><p>{msg}</p>"
+            else:
+                body = "<h1>Signed in to OpenDive</h1><p>You can close this tab.</p>"
+            self.wfile.write(body.encode("utf-8"))
+            done.set()
+
+        def log_message(self, *_args):
+            pass
+
+    try:
+        server = HTTPServer((REDIRECT_HOST, REDIRECT_PORT), _Handler)
+    except OSError as exc:
+        raise AuthError(f"Port {REDIRECT_PORT} is busy; close any other sign-in window and retry.") from exc
+
+    threading.Thread(target=server.serve_forever, name="opendive-oauth", daemon=True).start()
+    try:
+        url = f"{AUTHORIZE_URL}?" + urllib.parse.urlencode({
+            "response_type": "code", "client_id": CLIENT_ID, "redirect_uri": REDIRECT_URI,
+            "scope": SCOPES, "state": state, "code_challenge": challenge, "code_challenge_method": "S256",
+            "id_token_add_organizations": "true", "codex_cli_simplified_flow": "true",
+        })
+        if not webbrowser.open(url):
+            raise AuthError("Could not open browser for ChatGPT sign-in.")
+        if not done.wait(timeout):
+            raise AuthError("Timed out waiting for browser sign-in.")
+        if "error" in result:
+            raise AuthError(f"OAuth error: {result.get('error_description', result['error'])}")
+        if result.get("state") != state or not result.get("code"):
+            raise AuthError("OAuth callback state/code mismatch.")
+        tokens = _post_token(
+            {"grant_type": "authorization_code", "client_id": CLIENT_ID, "code": result["code"],
+             "code_verifier": verifier, "redirect_uri": REDIRECT_URI},
+            action="Token exchange",
+        )
+        save_tokens(tokens)
+        return tokens
+    finally:
+        server.shutdown()
+        server.server_close()

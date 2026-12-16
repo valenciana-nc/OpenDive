@@ -1,0 +1,187 @@
+"""Skydive-speed action-batching agent with pixel-delta settling and mouse takeover."""
+from __future__ import annotations
+
+import logging
+import time
+from collections import deque
+from dataclasses import dataclass
+from typing import Any, Callable
+
+from . import safety, win32_input
+from .capture import Frame, ScreenCapture, frame_diff
+from .client import CancelledError, CodexClient
+
+log = logging.getLogger("opendive.agent")
+
+ConfirmFn = Callable[[str, str], bool]
+EventFn = Callable[[str, Any], None]
+
+
+@dataclass(frozen=True)
+class RunReport:
+    ok: bool
+    status: str  # done | answer | ask | cancelled | stopped | failed
+    reply: str
+    steps: int = 0
+    actions: int = 0
+    elapsed_s: float = 0.0
+
+
+class SkydiveAgent:
+    """Fast vision + batched Win32 execution loop with instant physical interruption."""
+
+    def __init__(
+        self, *, client: CodexClient | None = None, capture: ScreenCapture | None = None,
+        driver: Any = win32_input, confirm: ConfirmFn | None = None, max_steps: int = 25, timeout_s: float = 180.0,
+    ) -> None:
+        self.client = client or CodexClient()
+        self.capture = capture or ScreenCapture()
+        self.driver, self.confirm = driver, confirm
+        self.max_steps, self.timeout_s = max(1, int(max_steps)), max(5.0, float(timeout_s))
+        self._history: deque[dict[str, Any]] = deque(maxlen=8)
+
+    def run(
+        self, goal: str, *, should_abort: Callable[[], bool] | None = None, on_event: EventFn | None = None,
+    ) -> RunReport:
+        goal = (goal or "").strip()
+        if not goal:
+            return RunReport(False, "failed", "Empty request.")
+        abort, emit = should_abort or (lambda: False), on_event or (lambda _k, _v: None)
+        started, steps, total_actions = time.monotonic(), 0, 0
+        deadline = started + self.timeout_s
+        note, last_sig, last_probe, stalled, active_cu = "", None, None, 0, False
+
+        def check_cancel(expected_cursor: tuple[int, int] | None = None) -> None:
+            if abort():
+                raise CancelledError("Stopped by user.")
+            if expected_cursor is not None and self.driver.user_moved_mouse(expected_cursor):
+                raise CancelledError("Paused — you took back the mouse.")
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Task reached its time budget.")
+
+        try:
+            for step in range(self.max_steps):
+                check_cancel()
+                steps = step + 1
+                frame, title = self.capture.grab(), self.driver.foreground_title()
+                emit("thinking", note or "Looking at your screen…")
+                dec = self.client.decide(
+                    goal, frame.jpeg, window_title=title, history=list(self._history), note=note, should_abort=abort,
+                )
+                kind, say, actions = dec["kind"], dec["say"], dec["actions"]
+                if kind in {"done", "answer", "ask"}:
+                    reply = say or ("Done." if kind == "done" else "Need more details.")
+                    self._history.append({"role": "user", "content": [{"type": "input_text", "text": goal}]})
+                    self._history.append({"role": "assistant", "content": [{"type": "output_text", "text": reply}]})
+                    return RunReport(kind in {"done", "answer"}, kind, reply, steps, total_actions, time.monotonic() - started)
+                if not actions:
+                    note = "Returned act with empty actions; act or return done/answer."
+                    continue
+
+                sig = tuple((a.get("kind"), a.get("x"), a.get("y"), a.get("text"), tuple(a.get("keys") or ())) for a in actions)
+                if sig == last_sig and last_probe is not None and frame_diff(last_probe, frame.probe) < 0.015:
+                    stalled += 1
+                    if stalled >= 2:
+                        return RunReport(False, "stopped", "Screen did not change after repeating that step.", steps, total_actions, time.monotonic() - started)
+                    note = "Previous identical batch caused no visible change; try a different target or shortcut."
+                    continue
+                stalled = 0
+
+                reason = safety.check_batch(actions, title)
+                if reason:
+                    summary = "; ".join(a.get("label") or a.get("kind", "") for a in actions)
+                    if self.confirm is None or not self.confirm(reason, summary):
+                        return RunReport(False, "ask", f"Confirmation required: {reason}", steps, total_actions, time.monotonic() - started)
+                    check_cancel()
+
+                if not active_cu:
+                    active_cu = True
+                    emit("computer_use", True)
+                if say:
+                    emit("status", say)
+
+                opened, expected_cursor, before_hwnd = False, None, self.driver.foreground_hwnd()
+                for action in actions:
+                    check_cancel(expected_cursor)
+                    expected_cursor, did_open = self._exec_one(action, frame, before_hwnd, emit, abort)
+                    opened = opened or did_open
+                    total_actions += 1
+
+                last_sig, last_probe = sig, frame.probe
+                note = "Executed: " + ", ".join(a.get("label") or a.get("kind", "") for a in actions)
+                self._wait_for_settle(frame.probe, before_hwnd, opened=opened, deadline=deadline, check_cancel=check_cancel)
+
+            return RunReport(False, "stopped", "Reached maximum steps before finishing.", steps, total_actions, time.monotonic() - started)
+        except CancelledError as exc:
+            return RunReport(False, "cancelled", str(exc), steps, total_actions, time.monotonic() - started)
+        except TimeoutError as exc:
+            return RunReport(False, "stopped", str(exc), steps, total_actions, time.monotonic() - started)
+        except Exception as exc:
+            log.exception("Agent run failed")
+            return RunReport(False, "failed", str(exc), steps, total_actions, time.monotonic() - started)
+        finally:
+            if active_cu:
+                emit("computer_use", False)
+            emit("cursor_clear", None)
+
+    def _exec_one(
+        self, action: dict[str, Any], frame: Frame, target_hwnd: int, emit: EventFn, abort: Callable[[], bool],
+    ) -> tuple[tuple[int, int] | None, bool]:
+        kind = action.get("kind", "")
+        xn, yn = float(action.get("x", -1)), float(action.get("y", -1))
+        pos = frame.to_screen(xn, yn) if xn >= 0 and yn >= 0 else None
+        if pos is not None:
+            emit("cursor", pos)
+
+        if kind in {"click", "double_click", "right_click"} and pos is not None:
+            return self.driver.click(*pos, button="right" if kind == "right_click" else "left", clicks=2 if kind == "double_click" else 1), False
+        if kind == "type":
+            cursor = self.driver.click(*pos) if pos is not None else None
+            if pos is not None:
+                time.sleep(0.03)
+            elif target_hwnd and hasattr(self.driver, "focus_hwnd"):
+                self.driver.focus_hwnd(target_hwnd)
+            if action.get("clear_first"):
+                self.driver.press_keys(["ctrl", "a"])
+                time.sleep(0.02)
+            self.driver.type_text(str(action.get("text") or ""))
+            return cursor, False
+        if kind == "key":
+            keys = [str(k) for k in (action.get("keys") or ()) if k]
+            if keys:
+                if target_hwnd and hasattr(self.driver, "focus_hwnd"):
+                    self.driver.focus_hwnd(target_hwnd)
+                self.driver.press_keys(keys)
+            return None, False
+        if kind == "scroll":
+            return self.driver.scroll(*(pos or self.driver.cursor_pos()), int(action.get("amount") or 360)), False
+        if kind == "drag" and pos is not None:
+            dst = frame.to_screen(float(action.get("x2", xn)), float(action.get("y2", yn)))
+            emit("cursor", dst)
+            return self.driver.drag(*pos, *dst, should_abort=abort), False
+        if kind == "open":
+            self.driver.launch(str(action.get("text") or ""))
+            return None, True
+        if kind == "wait":
+            end = time.monotonic() + max(50, min(3000, int(action.get("amount") or 300))) / 1000.0
+            while time.monotonic() < end:
+                if abort():
+                    raise CancelledError("Stopped by user.")
+                time.sleep(min(0.04, max(0.0, end - time.monotonic())))
+        return None, False
+
+    def _wait_for_settle(self, before_probe, before_hwnd: int, *, opened: bool, deadline: float, check_cancel) -> None:
+        max_wait, min_wait = (1.4, 0.25) if opened else (0.32, 0.06)
+        start, prev, changed = time.monotonic(), before_probe, False
+        end = min(deadline, start + max_wait)
+        while time.monotonic() < end:
+            check_cancel()
+            time.sleep(0.04)
+            cur, elapsed = self.capture.grab_probe(), time.monotonic() - start
+            if opened and self.driver.foreground_hwnd() != before_hwnd and elapsed >= min_wait:
+                return
+            if frame_diff(before_probe, cur) > 0.015:
+                changed = True
+            if changed and elapsed >= min_wait and frame_diff(prev, cur) < 0.008:
+                return
+            prev = cur

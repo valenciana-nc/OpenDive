@@ -1,0 +1,407 @@
+"""Unit and integration tests for OpenDive core modules."""
+from __future__ import annotations
+
+import base64
+import ctypes
+import io
+import json
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import numpy as np
+
+from opendive import DEFAULT_MODEL, auth, capture, safety, voice, win32_input
+from opendive.agent import SkydiveAgent
+from opendive.client import STEP_SCHEMA, CancelledError, ClientError, CodexClient, _parse_step, _read_sse_text
+
+
+def _fake_jwt(payload: dict) -> str:
+    body = base64.urlsafe_b64encode(json.dumps(payload).encode()).rstrip(b"=").decode()
+    return f"eyJhbGciOiJub25lIn0.{body}.sig"
+
+
+class AuthTests(unittest.TestCase):
+    def test_load_codex_cli_tokens_extracts_account_and_email(self) -> None:
+        id_tok = _fake_jwt({"email": "dev@example.com", "https://api.openai.com/auth": {"chatgpt_account_id": "acct_123"}})
+        acc_tok = _fake_jwt({"exp": time.time() + 7200})
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "auth.json"
+            path.write_text(json.dumps({"tokens": {"access_token": acc_tok, "refresh_token": "ref", "id_token": id_tok}}))
+            tokens = auth._load_codex_cli_tokens(path)
+            assert tokens is not None
+            self.assertEqual(tokens.account_id, "acct_123")
+            self.assertEqual(tokens.refresh_token, "ref")
+            with patch.object(auth, "load_tokens", return_value=tokens):
+                self.assertEqual(auth.account_email(), "dev@example.com")
+
+    def test_get_credentials_refreshes_expiring_token(self) -> None:
+        old = auth.TokenSet("old", "ref1", "", time.time() + 10, "acct_1")
+        resp = MagicMock(status_code=200)
+        resp.json.return_value = {"access_token": "new_tok", "refresh_token": "ref2", "expires_in": 3600}
+        saved = []
+        with (
+            patch.object(auth, "load_tokens", return_value=old),
+            patch.object(auth, "save_tokens", side_effect=saved.append),
+            patch("opendive.auth.requests.post", return_value=resp),
+        ):
+            tok, _acct = auth.get_credentials()
+            self.assertEqual(tok, "new_tok")
+            self.assertEqual(saved[0].refresh_token, "ref2")
+
+    def test_get_credentials_raises_when_signed_out(self) -> None:
+        with patch.object(auth, "load_tokens", return_value=None):
+            with self.assertRaises(auth.NotSignedIn):
+                auth.get_credentials()
+
+    def test_refresh_401_clears_tokens(self) -> None:
+        old = auth.TokenSet("old", "ref1", "", time.time() - 5, None)
+        resp = MagicMock(status_code=401)
+        with (
+            patch.object(auth, "load_tokens", return_value=old),
+            patch.object(auth, "sign_out") as logout,
+            patch("opendive.auth.requests.post", return_value=resp),
+        ):
+            with self.assertRaises(auth.AuthError):
+                auth.get_credentials()
+            logout.assert_called_once()
+
+
+class CaptureTests(unittest.TestCase):
+    def test_frame_to_screen_respects_origin_and_scale(self) -> None:
+        probe = np.zeros((64, 96, 3), dtype=np.uint8)
+        frame = capture.Frame(b"jpg", 1280, 720, origin_x=1920, origin_y=100, scale=0.5, probe=probe)
+        self.assertEqual(frame.to_screen(500, 500), (1920 + 1280, 100 + 720))
+        self.assertEqual(frame.to_screen(-50, 1500), (1920, 100 + 1440))
+
+    def test_probe_from_bgra_and_diff(self) -> None:
+        raw_black = bytes(4 * 200 * 100)
+        raw_white = bytes([255] * (4 * 200 * 100))
+        p0 = capture.probe_from_bgra(raw_black, 200, 100)
+        p1 = capture.probe_from_bgra(raw_white, 200, 100)
+        self.assertEqual(p0.shape, (64, 96, 3))
+        self.assertEqual(capture.frame_diff(p0, p0), 0.0)
+        self.assertAlmostEqual(capture.frame_diff(p0, p1), 1.0, places=3)
+
+    def test_pick_monitor_selects_second_display_or_virtual_fallback(self) -> None:
+        mons = [
+            {"left": 0, "top": 0, "width": 3840, "height": 1080},
+            {"left": 0, "top": 0, "width": 1920, "height": 1080},
+            {"left": 1920, "top": 0, "width": 1920, "height": 1080},
+        ]
+        self.assertEqual(capture.pick_monitor(mons, (2100, 200))["left"], 1920)
+        self.assertEqual(capture.pick_monitor([mons[0]], (10, 10))["width"], 3840)
+
+
+class Win32InputAndSafetyTests(unittest.TestCase):
+    def test_sendinput_struct_size_on_64bit_windows(self) -> None:
+        if sys.platform == "win32" and ctypes.sizeof(ctypes.c_void_p) == 8:
+            self.assertEqual(ctypes.sizeof(win32_input._INPUT), 40)
+
+    def test_user_moved_mouse_threshold(self) -> None:
+        with patch.object(win32_input, "cursor_pos", return_value=(150, 150)):
+            self.assertFalse(win32_input.user_moved_mouse((140, 145), threshold=24))
+            self.assertTrue(win32_input.user_moved_mouse((100, 150), threshold=24))
+
+    def test_launch_rejects_shell_metacharacters(self) -> None:
+        for bad in ("notepad & calc", "cmd | whoami", "echo hi > out.txt", "calc\ncmd"):
+            with self.assertRaises(ValueError):
+                win32_input.launch(bad)
+
+    def test_launch_executes_clean_app_without_shell(self) -> None:
+        with patch("opendive.win32_input.subprocess.Popen") as popen:
+            win32_input.launch("notepad")
+            popen.assert_called_once()
+            self.assertEqual(popen.call_args.args[0], ["notepad"])
+            self.assertFalse(popen.call_args.kwargs["shell"])
+
+    def test_press_keys_does_not_inject_shift_for_ctrl_upper_a(self) -> None:
+        if sys.platform != "win32":
+            return
+        sent = []
+        with patch.object(win32_input, "_send", side_effect=lambda *ev: sent.extend(ev)):
+            win32_input.press_keys(["ctrl", "A"])
+        vks = [e.union.ki.wVk for e in sent]
+        self.assertNotIn(0x10, vks)  # no unintended Shift
+        self.assertEqual(vks, [0x11, 0x41, 0x41, 0x11])
+
+    def test_type_text_generates_unicode_events_without_clipboard(self) -> None:
+        if sys.platform != "win32":
+            return
+        sent = []
+        with patch.object(win32_input, "_send", side_effect=lambda *ev: sent.extend(ev)):
+            win32_input.type_text("Hi\n")
+        # 'H' (down+up), 'i' (down+up), '\n' (VK_RETURN down+up) = 6 events
+        self.assertEqual(len(sent), 6)
+        self.assertEqual(sent[0].union.ki.wScan, ord("H"))
+        self.assertEqual(sent[4].union.ki.wVk, 0x0D)
+
+    def test_safety_policy_flags_risky_and_allows_benign(self) -> None:
+        self.assertEqual(safety.check_action({"kind": "click", "label": "Submit search"}), "")
+        self.assertEqual(safety.check_action({"kind": "type", "label": "delete draft", "text": "hello"}), "")
+        self.assertTrue(safety.check_action({"kind": "click", "label": "Delete repository"}))
+        self.assertTrue(safety.check_action({"kind": "key", "keys": ["enter"]}, "Windows PowerShell"))
+        self.assertEqual(safety.check_action({"kind": "key", "keys": ["enter"]}, "Notepad"), "")
+        self.assertTrue(safety.check_action({"kind": "key", "keys": ["delete"]}, "Explorer"))
+        self.assertTrue(safety.check_action({"kind": "open", "text": "file:///C:/Windows"}))
+        self.assertEqual(safety.check_action({"kind": "open", "text": "https://example.com"}), "")
+
+
+class ClientTests(unittest.TestCase):
+    def test_default_model_is_gpt_6_1_terra_and_schema_valid(self) -> None:
+        with patch.dict("os.environ", {}, clear=True):
+            client = CodexClient()
+            self.assertEqual(client.model, DEFAULT_MODEL)
+            self.assertEqual(client.model, "gpt-6.1-terra")
+            self.assertEqual(client.effort, "low")
+        keys_schema = STEP_SCHEMA["properties"]["actions"]["items"]["properties"]["keys"]
+        self.assertEqual(keys_schema["maxItems"], 5)
+        self.assertNotIn("maxLength", keys_schema)
+
+    def test_sse_streaming_parses_deltas_and_honors_abort(self) -> None:
+        payload = json.dumps({"kind": "answer", "say": "Four.", "actions": []})
+        lines = [
+            f"data: {json.dumps({'type': 'response.output_text.delta', 'delta': payload[:12]})}",
+            f"data: {json.dumps({'type': 'response.output_text.delta', 'delta': payload[12:]})}",
+            "data: [DONE]",
+        ]
+        resp = MagicMock()
+        resp.iter_lines.return_value = iter(lines)
+        parsed = _parse_step(_read_sse_text(resp, lambda: False))
+        self.assertEqual(parsed["kind"], "answer")
+        self.assertEqual(parsed["say"], "Four.")
+
+        resp.iter_lines.return_value = iter(lines)
+        with self.assertRaises(CancelledError):
+            _read_sse_text(resp, lambda: True)
+
+    def test_client_falls_back_when_priority_service_tier_rejected(self) -> None:
+        bad = MagicMock(status_code=400, text='{"error":"unsupported service_tier"}')
+        bad.__enter__.return_value = bad
+        ok = MagicMock(status_code=200)
+        ok.__enter__.return_value = ok
+        step = json.dumps({"kind": "done", "say": "All set.", "actions": []})
+        ok.iter_lines.return_value = iter([f"data: {json.dumps({'type': 'response.output_text.delta', 'delta': step})}"])
+
+        session = MagicMock()
+        session.post.side_effect = [bad, ok]
+        client = CodexClient(fast=True, session=session)
+        with patch.object(auth, "get_credentials", return_value=("tok", "acct")):
+            res = client.decide("say hi", b"jpg")
+        self.assertEqual(res["kind"], "done")
+        self.assertFalse(client.fast)
+        self.assertIn("service_tier", session.post.call_args_list[0].kwargs["json"])
+        self.assertNotIn("service_tier", session.post.call_args_list[1].kwargs["json"])
+
+    def test_client_retries_once_on_401_with_force_refresh(self) -> None:
+        unauth = MagicMock(status_code=401, text="expired")
+        unauth.__enter__.return_value = unauth
+        ok = MagicMock(status_code=200)
+        ok.__enter__.return_value = ok
+        ok.iter_lines.return_value = iter([f"data: {json.dumps({'type': 'response.output_text.delta', 'delta': json.dumps({'kind': 'answer', 'say': 'ok', 'actions': []})})}"])
+        session = MagicMock()
+        session.post.side_effect = [unauth, ok]
+        client = CodexClient(fast=False, session=session)
+        with patch.object(auth, "get_credentials", return_value=("tok", None)) as creds:
+            res = client.decide("ping", b"jpg")
+        self.assertEqual(res["say"], "ok")
+        self.assertEqual([c.kwargs["force_refresh"] for c in creds.call_args_list], [False, True])
+
+    def test_parse_step_rejects_bad_json(self) -> None:
+        with self.assertRaises(ClientError):
+            _parse_step("not json")
+
+
+class _FakeDriver:
+    def __init__(self) -> None:
+        self.calls: list[tuple] = []
+        self.moved = False
+        self.title = "Notepad"
+        self.hwnd = 42
+
+    def foreground_title(self) -> str:
+        return self.title
+
+    def foreground_hwnd(self) -> int:
+        return self.hwnd
+
+    def focus_hwnd(self, hwnd: int) -> bool:
+        self.calls.append(("focus", hwnd))
+        return True
+
+    def cursor_pos(self) -> tuple[int, int]:
+        return (100, 100)
+
+    def user_moved_mouse(self, _expected) -> bool:
+        return self.moved
+
+    def click(self, x: int, y: int, *, button: str = "left", clicks: int = 1):
+        self.calls.append(("click", x, y, button, clicks))
+        return (x, y)
+
+    def type_text(self, text: str) -> None:
+        self.calls.append(("type", text))
+
+    def press_keys(self, keys) -> None:
+        self.calls.append(("key", list(keys)))
+
+    def scroll(self, x: int, y: int, amount: int):
+        self.calls.append(("scroll", x, y, amount))
+        return (x, y)
+
+    def drag(self, x1: int, y1: int, x2: int, y2: int, **_kw):
+        self.calls.append(("drag", x1, y1, x2, y2))
+        return (x2, y2)
+
+    def launch(self, target: str) -> None:
+        self.calls.append(("open", target))
+        self.hwnd += 1
+
+
+class _FakeCapture:
+    def __init__(self, *, changing: bool = True) -> None:
+        self.n = 0
+        self.changing = changing
+
+    def grab(self, _pt=None) -> capture.Frame:
+        self.n += 1
+        val = (self.n * 40) % 255 if self.changing else 0
+        return capture.Frame(b"jpg", 1000, 1000, 0, 0, 1.0, np.full((64, 96, 3), val, dtype=np.uint8))
+
+    def grab_probe(self, _pt=None) -> np.ndarray:
+        return np.full((64, 96, 3), 200 if self.changing else 0, dtype=np.uint8)
+
+
+class AgentTests(unittest.TestCase):
+    def test_ordinary_question_answers_in_one_turn_with_no_actions(self) -> None:
+        client = MagicMock()
+        client.decide.return_value = {"kind": "answer", "say": "It is 4.", "actions": []}
+        driver = _FakeDriver()
+        agent = SkydiveAgent(client=client, capture=_FakeCapture(), driver=driver)
+        report = agent.run("What is 2+2?")
+        self.assertTrue(report.ok)
+        self.assertEqual(report.status, "answer")
+        self.assertEqual(report.actions, 0)
+        self.assertEqual(driver.calls, [])
+
+    def test_action_batch_executes_multiple_steps_in_one_model_turn(self) -> None:
+        client = MagicMock()
+        client.decide.side_effect = [
+            {
+                "kind": "act",
+                "say": "Searching now.",
+                "actions": [
+                    {"kind": "type", "x": 500, "y": 100, "text": "lofi beats", "clear_first": True, "label": "Search box"},
+                    {"kind": "key", "keys": ["enter"], "label": "Submit search"},
+                ],
+            },
+            {"kind": "done", "say": "Playing results.", "actions": []},
+        ]
+        driver = _FakeDriver()
+        events = []
+        agent = SkydiveAgent(client=client, capture=_FakeCapture(), driver=driver)
+        report = agent.run("Search lofi beats", on_event=lambda k, v: events.append((k, v)))
+        self.assertTrue(report.ok)
+        self.assertEqual(report.steps, 2)
+        self.assertEqual(report.actions, 2)
+        self.assertEqual(driver.calls[0], ("click", 500, 100, "left", 1))
+        self.assertEqual(driver.calls[1], ("key", ["ctrl", "a"]))
+        self.assertEqual(driver.calls[2], ("type", "lofi beats"))
+        self.assertIn(("computer_use", True), events)
+        self.assertIn(("computer_use", False), events)
+
+    def test_physical_mouse_takeover_cancels_mid_batch(self) -> None:
+        client = MagicMock()
+        client.decide.return_value = {
+            "kind": "act",
+            "say": "Clicking twice.",
+            "actions": [
+                {"kind": "click", "x": 100, "y": 100, "label": "First"},
+                {"kind": "click", "x": 200, "y": 200, "label": "Second"},
+            ],
+        }
+        driver = _FakeDriver()
+        orig_click = driver.click
+
+        def click_then_move(*a, **kw):
+            res = orig_click(*a, **kw)
+            driver.moved = True
+            return res
+
+        driver.click = click_then_move
+        agent = SkydiveAgent(client=client, capture=_FakeCapture(), driver=driver)
+        report = agent.run("Do two clicks")
+        self.assertEqual(report.status, "cancelled")
+        self.assertIn("mouse", report.reply.lower())
+        self.assertEqual(report.actions, 1)
+
+    def test_risky_batch_blocked_when_confirmation_denied(self) -> None:
+        client = MagicMock()
+        client.decide.return_value = {
+            "kind": "act",
+            "say": "Deleting file.",
+            "actions": [{"kind": "click", "x": 300, "y": 300, "label": "Delete permanently"}],
+        }
+        driver = _FakeDriver()
+        agent = SkydiveAgent(client=client, capture=_FakeCapture(), driver=driver, confirm=lambda _r, _s: False)
+        report = agent.run("Delete file")
+        self.assertFalse(report.ok)
+        self.assertEqual(report.status, "ask")
+        self.assertEqual(driver.calls, [])
+
+    def test_stuck_loop_stops_on_repeated_unchanged_batch(self) -> None:
+        client = MagicMock()
+        client.decide.return_value = {
+            "kind": "act",
+            "say": "Clicking button.",
+            "actions": [{"kind": "click", "x": 100, "y": 100, "label": "Button"}],
+        }
+        agent = SkydiveAgent(client=client, capture=_FakeCapture(changing=False), driver=_FakeDriver(), max_steps=10)
+        report = agent.run("Click broken button")
+        self.assertEqual(report.status, "stopped")
+        self.assertLessEqual(report.steps, 4)
+
+
+class VoiceTests(unittest.TestCase):
+    def test_pcm16_to_wav_roundtrip(self) -> None:
+        pcm = np.zeros(1600, dtype="<i2").tobytes()
+        wav = voice.pcm16_to_wav(pcm)
+        self.assertTrue(wav.startswith(b"RIFF"))
+        import wave
+        with wave.open(io.BytesIO(wav), "rb") as w:
+            self.assertEqual((w.getnchannels(), w.getsampwidth(), w.getframerate()), (1, 2, 16000))
+
+    def test_hands_free_vad_triggers_barge_in_and_emits_utterance(self) -> None:
+        emitted = []
+        done = threading.Event()
+        barged = []
+
+        def on_utt(wav: bytes) -> None:
+            emitted.append(wav)
+            done.set()
+
+        listener = voice.VoiceListener(on_utt, on_speech_start=lambda: barged.append(True), threshold=0.02, silence_s=0.064, min_speech_s=0.064)
+        listener._hands_free = True
+        quiet = np.zeros((voice.BLOCK_SAMPLES, 1), dtype=np.int16)
+        loud = np.full((voice.BLOCK_SAMPLES, 1), 8000, dtype=np.int16)
+        listener._on_audio(quiet, voice.BLOCK_SAMPLES, None, None)
+        for _ in range(4):
+            listener._on_audio(loud, voice.BLOCK_SAMPLES, None, None)
+        for _ in range(3):
+            listener._on_audio(quiet, voice.BLOCK_SAMPLES, None, None)
+        self.assertTrue(done.wait(2.0))
+        self.assertEqual(len(barged), 1)
+        self.assertTrue(emitted[0].startswith(b"RIFF"))
+
+    def test_speaker_calls_on_done_for_empty_text(self) -> None:
+        called = []
+        voice.Speaker().speak("   ", on_done=lambda: called.append(True))
+        self.assertEqual(called, [True])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,113 @@
+"""Qt UI and CLI tests for OpenDive orb, aura overlay, ghost cursor, and entrypoint."""
+from __future__ import annotations
+
+import unittest
+from unittest.mock import patch
+
+from PyQt6.QtCore import Qt
+from PyQt6.QtGui import QImage, QPainter
+from PyQt6.QtWidgets import QApplication
+
+import main as app_main
+from opendive.agent import RunReport
+from opendive.ui import ComputerUseOverlay, FloatingOrb, GhostCursor, OpenDiveWindow, StatusPill, paint_orb
+
+
+class OpenDiveUiTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_floating_orb_chat_submit_and_paint(self) -> None:
+        orb = FloatingOrb(account_label=lambda: "user@example.com")
+        submitted = []
+        orb.chat_submitted.connect(submitted.append)
+        try:
+            orb.toggle_chat(True)
+            self.assertEqual(orb.width(), FloatingOrb.W_OPEN)
+            orb._input.setText("Open Notepad")
+            orb._submit()
+            self.assertEqual(submitted, ["Open Notepad"])
+            self.assertEqual(orb.width(), FloatingOrb.W_CLOSED)
+
+            img = QImage(64, 64, QImage.Format.Format_ARGB32_Premultiplied)
+            img.fill(Qt.GlobalColor.transparent)
+            p = QPainter(img)
+            paint_orb(p, img.rect().toRectF(), 1.2, energy=0.5)
+            p.end()
+            # Center pixel should be opaque violet/white, not empty transparent
+            self.assertGreater(img.pixelColor(32, 32).alpha(), 200)
+        finally:
+            orb.close()
+            orb.deleteLater()
+
+    def test_status_pill_updates_and_hides_on_empty(self) -> None:
+        orb = FloatingOrb()
+        pill = StatusPill()
+        try:
+            pill.set_text("Working on it…", orb)
+            self.assertTrue(pill.isVisible())
+            pill.reanchor(orb)
+            pill.set_text("")
+            self.assertFalse(pill.isVisible())
+        finally:
+            pill.close()
+            pill.deleteLater()
+            orb.close()
+            orb.deleteLater()
+
+    def test_overlay_and_ghost_cursor_lifecycle_releases_windows(self) -> None:
+        overlay = ComputerUseOverlay(self.app)
+        cursor = GhostCursor(self.app)
+        try:
+            overlay.set_active(True)
+            self.assertTrue(overlay._active)
+            cursor.move_to(200, 200)
+            cursor.move_to(350, 260)
+            cursor.clear()
+        finally:
+            overlay.close()
+            cursor.close()
+        self.assertEqual(overlay._windows, [])
+        self.assertEqual(cursor._windows, [])
+
+    def test_desktop_window_messages_controls_and_close_to_orb(self) -> None:
+        win = OpenDiveWindow(model_name="gpt-6.1-terra")
+        goals = []
+        win.goal_submitted.connect(goals.append)
+        try:
+            win.set_account("dev@example.com")
+            self.assertIn("dev@example.com", win._acct_btn.text())
+            win.set_hands_free(True)
+            self.assertTrue(win._hf_btn.isChecked())
+            win._input.setText("Open Notepad")
+            win._on_submit()
+            self.assertEqual(goals, ["Open Notepad"])
+            win.add_message("user", "Open Notepad")
+            win.add_message("assistant", "Opened Notepad.")
+            self.assertIsNone(win._welcome)
+            win.set_state("thinking", "Working…")
+            self.assertEqual(win._send_btn.text(), "Stop (Esc)")
+            win.set_state("idle")
+            self.assertEqual(win._send_btn.text(), "Send")
+            win.show()
+            win.close()  # hides to orb instead of quitting
+            self.assertFalse(win.isVisible())
+        finally:
+            win.deleteLater()
+
+    def test_cli_mode_executes_agent_and_returns_exit_code(self) -> None:
+        report = RunReport(True, "done", "Opened Notepad.", steps=1, actions=1, elapsed_s=0.4)
+        with patch("main.SkydiveAgent.run", return_value=report):
+            code = app_main.main(["Open", "Notepad"])
+        self.assertEqual(code, 0)
+
+    def test_cli_logout_clears_credentials(self) -> None:
+        with patch("main.auth.sign_out") as logout:
+            code = app_main.main(["--logout"])
+        self.assertEqual(code, 0)
+        logout.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()

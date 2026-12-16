@@ -1,0 +1,417 @@
+"""OpenDive entrypoint: voice-first desktop orb or one-shot CLI."""
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import sys
+import threading
+from dataclasses import asdict
+
+from opendive import DEFAULT_MODEL, ROOT, auth, env, env_bool
+from opendive.agent import SkydiveAgent
+from opendive.capture import ScreenCapture
+from opendive.client import CodexClient
+from opendive.voice import Speaker, VoiceListener, transcribe_wav
+from opendive.win32_input import enable_dpi_awareness, setup_windows_app
+
+log = logging.getLogger("opendive")
+ICON_PATH = ROOT / "assets" / "helper_logo.ico"
+
+
+def _cli_confirm(reason: str, summary: str) -> bool:
+    if not sys.stdin.isatty():
+        return False
+    ans = input(f"[Confirm] {reason}\nActions: {summary}\nAllow? [y/N] ")
+    return ans.strip().lower() in {"y", "yes"}
+
+
+def _run_cli(goal: str, *, model: str | None) -> int:
+    enable_dpi_awareness()
+    agent = SkydiveAgent(
+        client=CodexClient(model=model),
+        capture=ScreenCapture(max_edge=int(env("OPENDIVE_MAX_EDGE", "1280"))),
+        confirm=_cli_confirm,
+        max_steps=int(env("OPENDIVE_MAX_STEPS", "25")),
+        timeout_s=float(env("OPENDIVE_TIMEOUT_SEC", "180")),
+    )
+    abort = threading.Event()
+    try:
+        report = agent.run(
+            goal,
+            should_abort=abort.is_set,
+            on_event=lambda k, v: print(f"[{k}] {v}", flush=True) if k in {"status", "thinking"} else None,
+        )
+        print(json.dumps(asdict(report), ensure_ascii=True))
+        return 0 if report.ok else 1
+    except KeyboardInterrupt:
+        abort.set()
+        return 130
+
+
+def _run_desktop(model: str | None, *, background: bool = False) -> int:
+    enable_dpi_awareness()
+    setup_windows_app(ROOT, ICON_PATH)
+    from PyQt6.QtCore import QObject, QTimer, pyqtSignal, pyqtSlot
+    from PyQt6.QtGui import QIcon
+    from PyQt6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
+    from opendive.ui import ComputerUseOverlay, FloatingOrb, GhostCursor, OpenDiveWindow, StatusPill
+
+    app = QApplication(sys.argv)
+    app.setApplicationName("OpenDive")
+    app.setApplicationDisplayName("OpenDive")
+    app.setQuitOnLastWindowClosed(False)
+    icon = QIcon(str(ICON_PATH)) if ICON_PATH.exists() else QIcon()
+    app.setWindowIcon(icon)
+
+    class DesktopController(QObject):
+        sig_state = pyqtSignal(str)
+        sig_status = pyqtSignal(str)
+        sig_reply = pyqtSignal(str, bool)
+        sig_cu = pyqtSignal(bool)
+        sig_cursor = pyqtSignal(int, int)
+        sig_cursor_clear = pyqtSignal()
+        sig_approval = pyqtSignal(object)
+        sig_goal = pyqtSignal(str)
+        sig_toggle_chat = pyqtSignal()
+        sig_escape = pyqtSignal()
+        sig_speech_done = pyqtSignal()
+        sig_account = pyqtSignal()
+
+        def __init__(self) -> None:
+            super().__init__()
+            self._abort = threading.Event()
+            self._busy = False
+            self._restore_window = False
+            self._speaker = Speaker()
+            self._speak_replies = env_bool("OPENDIVE_SPEAK_REPLIES", True)
+            self._client = CodexClient(model=model)
+            self._window = OpenDiveWindow(model_name=self._client.model)
+            self._window.setWindowIcon(icon)
+            self._orb = FloatingOrb(account_label=self._account_email)
+            self._pill = StatusPill()
+            self._overlay = ComputerUseOverlay(app)
+            self._cursor = GhostCursor(app)
+            self._hide_timer = QTimer(self)
+            self._hide_timer.setSingleShot(True)
+            self._hide_timer.timeout.connect(lambda: self._pill.set_text(""))
+            self._agent = SkydiveAgent(
+                client=self._client,
+                capture=ScreenCapture(max_edge=int(env("OPENDIVE_MAX_EDGE", "1280"))),
+                confirm=self._confirm,
+                max_steps=int(env("OPENDIVE_MAX_STEPS", "25")),
+                timeout_s=float(env("OPENDIVE_TIMEOUT_SEC", "180")),
+            )
+            self._voice = VoiceListener(self._on_voice_wav, on_speech_start=self._on_speech_barge_in)
+
+            self.sig_state.connect(self._set_state)
+            self.sig_status.connect(self._show_status)
+            self.sig_reply.connect(self._on_reply)
+            self.sig_cu.connect(self._on_computer_use)
+            self.sig_cursor.connect(self._cursor.move_to)
+            self.sig_cursor_clear.connect(self._cursor.clear)
+            self.sig_approval.connect(self._show_approval)
+            self.sig_goal.connect(self._start_goal)
+            self.sig_toggle_chat.connect(self._orb.toggle_chat)
+            self.sig_escape.connect(self._cancel)
+            self.sig_speech_done.connect(lambda: self._set_state(FloatingOrb.IDLE) if not self._busy else None)
+            self.sig_account.connect(self._refresh_account)
+
+            self._window.goal_submitted.connect(self._start_goal)
+            self._window.stop_requested.connect(self._cancel)
+            self._window.hands_free_toggled.connect(self._set_hands_free)
+            self._window.voice_hold_started.connect(self._start_ptt)
+            self._window.voice_hold_finished.connect(self._stop_ptt)
+            self._window.muted_toggled.connect(self._orb.set_muted)
+            self._window.login_requested.connect(self._start_login)
+            self._window.logout_requested.connect(self._sign_out)
+
+            self._orb.open_app_requested.connect(self._show_window)
+            self._orb.chat_submitted.connect(self._start_goal)
+            self._orb.voice_hold_started.connect(self._start_ptt)
+            self._orb.voice_hold_finished.connect(self._stop_ptt)
+            self._orb.hands_free_toggled.connect(self._set_hands_free)
+            self._orb.muted_changed.connect(self._on_muted)
+            self._orb.login_requested.connect(self._start_login)
+            self._orb.logout_requested.connect(self._sign_out)
+            self._orb.quit_requested.connect(self.shutdown)
+            self._orb.moved.connect(lambda: self._pill.reanchor(self._orb) if self._pill.isVisible() else None)
+
+            screen = app.primaryScreen()
+            if screen:
+                g = screen.availableGeometry()
+                self._orb.move(g.center().x() - self._orb.width() // 2, g.bottom() - self._orb.height() - 12)
+            self._refresh_account()
+            self._orb.show()
+            if not background:
+                self._show_window()
+            self._setup_tray()
+            self._setup_hotkeys()
+            if env_bool("OPENDIVE_VOICE_LISTEN", True) and self._voice.available():
+                self._set_hands_free(True)
+            if not auth.is_signed_in():
+                self._show_status("Sign in with ChatGPT to get started.")
+
+        def _account_email(self) -> str | None:
+            return (auth.account_email() or "ChatGPT") if auth.is_signed_in() else None
+
+        def _refresh_account(self) -> None:
+            self._window.set_account(self._account_email())
+
+        def _show_window(self) -> None:
+            if self._window.isMinimized():
+                self._window.showNormal()
+            self._window.show()
+            self._window.raise_()
+            self._window.activateWindow()
+
+        def _set_state(self, state: str) -> None:
+            self._orb.set_state(state)
+            self._window.set_state(state)
+
+        def _on_computer_use(self, active: bool) -> None:
+            self._overlay.set_active(active)
+            if active and self._window.isVisible():
+                self._restore_window = True
+                self._window.hide()
+            elif not active and self._restore_window:
+                self._restore_window = False
+                self._show_window()
+
+        def _setup_tray(self) -> None:
+            if not QSystemTrayIcon.isSystemTrayAvailable():
+                self._tray = None
+                return
+            tray = QSystemTrayIcon(icon, app)
+            tray.setToolTip("OpenDive")
+            menu = QMenu()
+            menu.addAction("Open OpenDive", self._show_window)
+            menu.addAction("Quick chat bar", lambda: self._orb.toggle_chat(True))
+            menu.addAction("Sign in with ChatGPT", self._start_login)
+            menu.addSeparator()
+            menu.addAction("Quit OpenDive", self.shutdown)
+            tray.setContextMenu(menu)
+            tray.activated.connect(
+                lambda r: self._show_window()
+                if r in {QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick}
+                else None
+            )
+            tray.show()
+            self._tray = tray
+
+        def _setup_hotkeys(self) -> None:
+            self._listener = None
+            try:
+                from pynput import keyboard
+                hotkey = {p.strip().lower() for p in env("OPENDIVE_HOTKEY", "ctrl+shift+space").split("+") if p.strip()}
+                pressed: set[str] = set()
+                aliases = {"ctrl_l": "ctrl", "ctrl_r": "ctrl", "shift_l": "shift", "shift_r": "shift",
+                           "alt_l": "alt", "alt_r": "alt", " ": "space"}
+
+                def kname(k):
+                    raw = getattr(k, "char", None) or getattr(k, "name", None)
+                    return aliases.get(raw.lower(), raw.lower()) if isinstance(raw, str) and raw else None
+
+                def on_press(k):
+                    n = kname(k)
+                    if n == "esc":
+                        self._abort.set()
+                        self.sig_escape.emit()
+                    elif n:
+                        pressed.add(n)
+                        if hotkey <= pressed:
+                            self.sig_toggle_chat.emit()
+
+                def on_release(k):
+                    n = kname(k)
+                    if n:
+                        pressed.discard(n)
+
+                self._listener = keyboard.Listener(on_press=on_press, on_release=on_release)
+                self._listener.start()
+            except Exception as exc:
+                log.warning("Global hotkeys unavailable: %s", exc)
+
+        def _set_hands_free(self, enabled: bool) -> None:
+            try:
+                ok = self._voice.set_hands_free(enabled and not self._orb.muted)
+            except Exception as exc:
+                ok = False
+                self._show_status(f"Mic error: {exc}")
+            self._orb.set_hands_free(ok)
+            self._window.set_hands_free(ok)
+
+        def _on_muted(self, muted: bool) -> None:
+            self._window.set_muted(muted)
+            if muted:
+                self._speaker.stop()
+                self._voice.set_hands_free(False)
+                self._orb.set_hands_free(False)
+                self._window.set_hands_free(False)
+
+        def _on_speech_barge_in(self) -> None:
+            self._speaker.stop()
+            self.sig_state.emit(FloatingOrb.LISTENING)
+
+        def _start_ptt(self) -> None:
+            if self._orb.muted or self._busy:
+                return
+            self._speaker.stop()
+            if self._voice.start_ptt():
+                self.sig_state.emit(FloatingOrb.LISTENING)
+
+        def _stop_ptt(self) -> None:
+            wav = self._voice.stop_ptt()
+            if wav:
+                threading.Thread(target=self._on_voice_wav, args=(wav,), daemon=True).start()
+            elif not self._busy:
+                self.sig_state.emit(FloatingOrb.IDLE)
+
+        def _on_voice_wav(self, wav: bytes) -> None:
+            if self._busy or self._orb.muted:
+                return
+            self.sig_state.emit(FloatingOrb.THINKING)
+            self.sig_status.emit("Listening…")
+            try:
+                text = transcribe_wav(wav)
+            except Exception as exc:
+                self.sig_status.emit(f"Voice error: {exc}")
+                self.sig_state.emit(FloatingOrb.IDLE)
+                return
+            if text:
+                self.sig_goal.emit(text)
+            else:
+                self.sig_state.emit(FloatingOrb.IDLE)
+
+        def _start_goal(self, goal: str) -> None:
+            if self._busy:
+                self._show_status("Already working — press Esc or move mouse to stop.")
+                return
+            self._busy = True
+            self._abort.clear()
+            self._speaker.stop()
+            self._voice.set_paused(True)
+            self._window.add_message("user", goal)
+            self._set_state(FloatingOrb.THINKING)
+            self._show_status(goal)
+            threading.Thread(target=self._run_worker, args=(goal,), name="opendive-agent", daemon=True).start()
+
+        def _run_worker(self, goal: str) -> None:
+            def on_event(kind: str, val) -> None:
+                if kind in {"status", "thinking"} and isinstance(val, str):
+                    self.sig_status.emit(val)
+                elif kind == "computer_use":
+                    self.sig_cu.emit(bool(val))
+                elif kind == "cursor":
+                    self.sig_cursor.emit(val[0], val[1])
+                elif kind == "cursor_clear":
+                    self.sig_cursor_clear.emit()
+
+            report = self._agent.run(goal, should_abort=self._abort.is_set, on_event=on_event)
+            self.sig_reply.emit(report.reply, report.ok)
+
+        def _confirm(self, reason: str, summary: str) -> bool:
+            req = {"reason": reason, "summary": summary, "event": threading.Event(), "ok": False}
+            self.sig_approval.emit(req)
+            while not req["event"].wait(0.05):
+                if self._abort.is_set():
+                    return False
+            return bool(req["ok"]) and not self._abort.is_set()
+
+        @pyqtSlot(object)
+        def _show_approval(self, req: dict) -> None:
+            box = QMessageBox()
+            box.setWindowTitle("Allow OpenDive action")
+            box.setText(f"{req['reason']}\n\n{req['summary']}")
+            box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+            box.setDefaultButton(QMessageBox.StandardButton.No)
+            req["ok"] = box.exec() == QMessageBox.StandardButton.Yes
+            req["event"].set()
+
+        def _show_status(self, text: str) -> None:
+            self._hide_timer.stop()
+            self._pill.set_text(text, self._orb)
+            self._window.set_state(self._orb.state, text)
+
+        def _on_reply(self, text: str, _ok: bool) -> None:
+            self._busy = False
+            self._on_computer_use(False)
+            self._cursor.clear()
+            self._voice.set_paused(False)
+            self._window.add_message("assistant", text)
+            self._set_state(FloatingOrb.IDLE)
+            self._show_status(text)
+            self._hide_timer.start(max(5000, min(16000, 2500 + 55 * len(text))))
+            if self._speak_replies and not self._orb.muted and not self._abort.is_set():
+                self._set_state(FloatingOrb.SPEAKING)
+                self._speaker.speak(text, on_done=self.sig_speech_done.emit)
+
+        def _cancel(self) -> None:
+            self._abort.set()
+            self._speaker.stop()
+            self._on_computer_use(False)
+            self._cursor.clear()
+
+        def _start_login(self) -> None:
+            self._show_status("Opening browser for ChatGPT sign-in…")
+
+            def _do():
+                try:
+                    auth.login()
+                    self.sig_account.emit()
+                    self.sig_status.emit(f"Signed in as {auth.account_email() or 'ChatGPT'}.")
+                except Exception as exc:
+                    self.sig_status.emit(f"Sign-in failed: {exc}")
+
+            threading.Thread(target=_do, daemon=True).start()
+
+        def _sign_out(self) -> None:
+            auth.sign_out()
+            self._refresh_account()
+            self._show_status("Signed out of ChatGPT.")
+
+        def shutdown(self) -> None:
+            self._abort.set()
+            self._speaker.stop()
+            self._voice.close()
+            if self._listener is not None:
+                self._listener.stop()
+            self._overlay.close()
+            self._cursor.close()
+            self._pill.hide()
+            self._window.hide()
+            self._orb.hide()
+            if self._tray is not None:
+                self._tray.hide()
+            app.quit()
+
+    controller = DesktopController()
+    app.aboutToQuit.connect(controller.shutdown)
+    return app.exec()
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="OpenDive — voice-first Skydive-speed Windows computer use")
+    parser.add_argument("goal", nargs="*", help="Run a one-shot task in CLI mode")
+    parser.add_argument("--model", default=None, help=f"Override model (default: {DEFAULT_MODEL})")
+    parser.add_argument("--login", action="store_true", help="Sign in with ChatGPT subscription OAuth")
+    parser.add_argument("--logout", action="store_true", help="Sign out and clear stored token")
+    parser.add_argument("--background", action="store_true", help="Start minimized to the floating orb and tray")
+    args = parser.parse_args(argv)
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    if args.logout:
+        auth.sign_out()
+        print("Signed out.")
+        return 0
+    if args.login:
+        auth.login()
+        print(f"Signed in as {auth.account_email() or 'ChatGPT'}.")
+        return 0
+    if args.goal:
+        return _run_cli(" ".join(args.goal), model=args.model)
+    return _run_desktop(model=args.model, background=args.background)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

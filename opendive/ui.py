@@ -1,0 +1,709 @@
+"""Floating purple lava orb, status pill, breathing computer-use aura, and smooth ghost cursor."""
+from __future__ import annotations
+
+import math
+
+from PyQt6.QtCore import QEasingCurve, QElapsedTimer, QEvent, QObject, QPoint, QPointF, QRect, QRectF, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import QColor, QFont, QFontMetrics, QFontMetricsF, QLinearGradient, QPainter, QPainterPath, QPen, QPolygonF, QRadialGradient
+from PyQt6.QtWidgets import (
+    QApplication, QFrame, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMenu,
+    QPushButton, QScrollArea, QVBoxLayout, QWidget,
+)
+
+from .win32_input import apply_dark_titlebar, exclude_from_capture
+
+AURA_LOW, AURA_HIGH = QColor("#c79bff"), QColor("#b478ff")
+BANNER_TEXT = "OpenDive is using your computer  ·  Move mouse or Esc to stop"
+
+
+def paint_orb(painter: QPainter, rect: QRectF, seconds: float, *, energy: float = 0.0) -> None:
+    """Luminous violet glass orb with soft animated sheen."""
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    radius = min(rect.width(), rect.height()) / 2.0
+    painter.translate(rect.center())
+    painter.scale(radius, radius)
+    painter.setPen(Qt.PenStyle.NoPen)
+
+    halo = QRadialGradient(0, 0.05, 1.25)
+    halo.setColorAt(0.7, QColor(183, 132, 241, 30 + int(energy * 36)))
+    halo.setColorAt(1.0, QColor(183, 132, 241, 0))
+    painter.setBrush(halo)
+    painter.drawEllipse(QRectF(-1.25, -1.20, 2.5, 2.5))
+
+    body = QLinearGradient(-0.15, -1.0, 0.2, 1.0)
+    for pos, col in ((0.0, "#ffffff"), (0.25, "#f5ebff"), (0.58, "#cfa6fa"), (1.0, "#8f55dc")):
+        body.setColorAt(pos, QColor(col))
+    painter.setBrush(body)
+    painter.drawEllipse(QRectF(-1.0, -1.0, 2.0, 2.0))
+
+    spec = QRadialGradient(-0.25 + math.sin(seconds * 1.1) * 0.16, -0.45 + math.cos(seconds * 0.9) * 0.08, 0.85)
+    for pos, alpha in ((0.0, 195), (0.4, 70), (1.0, 0)):
+        spec.setColorAt(pos, QColor(255, 255, 255, alpha))
+    painter.setBrush(spec)
+    painter.drawEllipse(QRectF(-1.0, -1.0, 2.0, 2.0))
+
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    painter.setPen(QPen(QColor(255, 255, 255, 220), 0.04))
+    painter.drawEllipse(QRectF(-0.98, -0.98, 1.96, 1.96))
+    painter.restore()
+
+
+class FloatingOrb(QWidget):
+    """Floating purple orb: click to type, hold to speak, right-click for menu."""
+
+    chat_submitted = pyqtSignal(str)
+    open_app_requested = pyqtSignal()
+    voice_hold_started = pyqtSignal()
+    voice_hold_finished = pyqtSignal()
+    hands_free_toggled = pyqtSignal(bool)
+    muted_changed = pyqtSignal(bool)
+    login_requested = pyqtSignal()
+    logout_requested = pyqtSignal()
+    quit_requested = pyqtSignal()
+    moved = pyqtSignal()
+
+    IDLE, LISTENING, THINKING, SPEAKING = "idle", "listening", "thinking", "speaking"
+    W_CLOSED, W_OPEN, HEIGHT = 48, 360, 48
+
+    def __init__(self, *, account_label=lambda: None) -> None:
+        super().__init__()
+        self._account_label = account_label
+        self.state, self.hands_free, self.muted = self.IDLE, False, False
+        self._chat_open = self._dragging = self._hold_active = False
+        self._drag_offset: QPoint | None = None
+        self._press_global: QPointF | None = None
+
+        self._clock = QElapsedTimer()
+        self._clock.start()
+        self._timer = QTimer(self, interval=33, timeout=self.update)
+        self._hold_timer = QTimer(self, singleShot=True, interval=260, timeout=self._on_hold)
+
+        self.setFixedSize(self.W_CLOSED, self.HEIGHT)
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool | Qt.WindowType.NoDropShadowWindowHint
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setToolTip("Click to type · Hold to speak · Right-click for menu")
+        self.setWindowTitle("OpenDive")
+
+        self._input = QLineEdit(self, placeholderText="Ask or tell OpenDive what to do…")
+        self._input.setFont(QFont("Segoe UI", 10))
+        self._input.setStyleSheet("QLineEdit { background: transparent; border: none; color: #111; padding: 0; }")
+        self._input.returnPressed.connect(self._submit)
+        self._input.installEventFilter(self)
+        self._input.hide()
+
+    def set_state(self, state: str) -> None:
+        self.state = state
+        self.update()
+
+    def set_hands_free(self, enabled: bool) -> None:
+        self.hands_free = bool(enabled)
+        self.update()
+
+    def set_muted(self, muted: bool) -> None:
+        self.muted = bool(muted)
+        self.muted_changed.emit(self.muted)
+        self.update()
+
+    def toggle_chat(self, open_state: bool | None = None) -> None:
+        target = (not self._chat_open) if open_state is None else bool(open_state)
+        if target == self._chat_open:
+            return
+        self._chat_open = target
+        self.setFixedSize(self.W_OPEN if target else self.W_CLOSED, self.HEIGHT)
+        if target:
+            self._input.setGeometry(50, 8, self.W_OPEN - 64, self.HEIGHT - 16)
+            self._input.clear()
+            self._input.show()
+            self.activateWindow()
+            self._input.setFocus(Qt.FocusReason.OtherFocusReason)
+        else:
+            self._input.hide()
+        self.update()
+
+    def _submit(self) -> None:
+        text = self._input.text().strip()
+        if text:
+            self._input.clear()
+            self.toggle_chat(False)
+            self.chat_submitted.emit(text)
+
+    def eventFilter(self, obj, event):  # type: ignore[override]
+        if obj is self._input and event.type() == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Escape:
+            self.toggle_chat(False)
+            return True
+        return super().eventFilter(obj, event)
+
+    def showEvent(self, event) -> None:  # type: ignore[override]
+        super().showEvent(event)
+        self._timer.start()
+
+    def hideEvent(self, event) -> None:  # type: ignore[override]
+        self._timer.stop()
+        super().hideEvent(event)
+
+    def moveEvent(self, event) -> None:  # type: ignore[override]
+        super().moveEvent(event)
+        self.moved.emit()
+
+    def mousePressEvent(self, event) -> None:  # type: ignore[override]
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            self._press_global, self._dragging, self._hold_active = event.globalPosition(), False, False
+            if event.position().x() <= self.HEIGHT:
+                self._hold_timer.start()
+            event.accept()
+        elif event.button() == Qt.MouseButton.RightButton:
+            self._show_menu(event.globalPosition().toPoint())
+            event.accept()
+
+    def mouseMoveEvent(self, event) -> None:  # type: ignore[override]
+        if self._drag_offset is not None and event.buttons() & Qt.MouseButton.LeftButton and not self._hold_active:
+            if self._press_global and (event.globalPosition() - self._press_global).manhattanLength() > 4:
+                self._dragging = True
+                self._hold_timer.stop()
+            if self._dragging:
+                self.move(event.globalPosition().toPoint() - self._drag_offset)
+            event.accept()
+
+    def mouseReleaseEvent(self, event) -> None:  # type: ignore[override]
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._hold_timer.stop()
+            if self._hold_active:
+                self._hold_active = False
+                self.voice_hold_finished.emit()
+            elif not self._dragging and event.position().x() <= self.HEIGHT:
+                self.toggle_chat()
+            self._drag_offset = self._press_global = None
+            self._dragging = False
+            event.accept()
+
+    def _on_hold(self) -> None:
+        if self._drag_offset is not None and not self._dragging:
+            self._hold_active = True
+            self.voice_hold_started.emit()
+
+    def _show_menu(self, pos: QPoint) -> None:
+        menu = QMenu(self)
+        menu.addAction("Open OpenDive", self.open_app_requested.emit)
+        menu.addAction("Quick chat bar", lambda: self.toggle_chat(True))
+        hf = menu.addAction("Hands-free voice")
+        hf.setCheckable(True)
+        hf.setChecked(self.hands_free)
+        hf.toggled.connect(self.hands_free_toggled.emit)
+        menu.addAction("Unmute" if self.muted else "Mute", lambda: self.set_muted(not self.muted))
+        menu.addSeparator()
+        email = self._account_label()
+        if email:
+            menu.addAction(f"ChatGPT: {email}").setEnabled(False)
+            menu.addAction("Sign out", self.logout_requested.emit)
+        else:
+            menu.addAction("Sign in with ChatGPT", self.login_requested.emit)
+        menu.addSeparator()
+        menu.addAction("Quit OpenDive", self.quit_requested.emit)
+        menu.exec(pos)
+        menu.deleteLater()
+
+    def paintEvent(self, _event) -> None:  # type: ignore[override]
+        t, p = self._clock.elapsed() / 1000.0, QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        if self._chat_open:
+            pill = QRectF(1, 2, self.width() - 2, self.height() - 4)
+            p.setBrush(QColor(255, 255, 255, 245))
+            p.setPen(QPen(QColor("#cccccc"), 1.0))
+            p.drawRoundedRect(pill, pill.height() / 2, pill.height() / 2)
+        energy = {self.IDLE: 0.15 if self.hands_free else 0.0, self.LISTENING: 0.45,
+                  self.THINKING: 0.65, self.SPEAKING: 0.9}.get(self.state, 0.0)
+        r = 17.5 * (1.0 + 0.025 * math.sin(t * (4.0 if energy > 0.2 else 1.5)))
+        paint_orb(p, QRectF(24 - r, 24 - r, r * 2, r * 2), t, energy=energy)
+        if self.state != self.IDLE or self.hands_free:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor("#8f55dc" if self.state != self.IDLE else "#22c55e"))
+            p.drawEllipse(QPointF(37, 37), 3.5, 3.5)
+
+
+class _OverlayWindow(QWidget):
+    """Click-through, capture-excluded per-monitor overlay base."""
+
+    def __init__(self, screen) -> None:
+        super().__init__()
+        self._screen = screen
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.WindowDoesNotAcceptFocus | Qt.WindowType.WindowTransparentForInput
+            | Qt.WindowType.NoDropShadowWindowHint
+        )
+        for attr in (Qt.WidgetAttribute.WA_TranslucentBackground, Qt.WidgetAttribute.WA_TransparentForMouseEvents,
+                     Qt.WidgetAttribute.WA_ShowWithoutActivating):
+            self.setAttribute(attr, True)
+        if screen is not None:
+            self.setGeometry(screen.geometry())
+            exclude_from_capture(self)
+
+
+class StatusPill(_OverlayWindow):
+    """Floating preview chip anchored directly above the orb."""
+
+    def __init__(self) -> None:
+        super().__init__(None)
+        self._text, self._font = "", QFont("Segoe UI", 9)
+        self.hide()
+
+    def reanchor(self, anchor: QWidget) -> None:
+        g = anchor.frameGeometry()
+        self.move(g.center().x() - self.width() // 2, g.top() - self.height() - 8)
+
+    def set_text(self, text: str, anchor: QWidget | None = None) -> None:
+        self._text = " ".join((text or "").split())[:220]
+        if not self._text:
+            self.hide()
+            return
+        m = QFontMetrics(self._font)
+        w = max(120, min(420, m.horizontalAdvance(self._text) + 28))
+        h = max(28, min(96, m.boundingRect(0, 0, w - 24, 200, int(Qt.TextFlag.TextWordWrap), self._text).height() + 14))
+        self.setFixedSize(w, h)
+        if anchor is not None:
+            self.reanchor(anchor)
+        self.show()
+        self.raise_()
+        self.update()
+
+    def paintEvent(self, _event) -> None:  # type: ignore[override]
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        rect = QRectF(0.5, 0.5, self.width() - 1, self.height() - 1)
+        r = min(12.0, rect.height() / 2)
+        p.setBrush(QColor(255, 255, 255, 245))
+        p.setPen(QPen(QColor("#cccccc"), 1.0))
+        p.drawRoundedRect(rect, r, r)
+        p.setFont(self._font)
+        p.setPen(QColor("#111111"))
+        p.drawText(rect.adjusted(10, 4, -10, -4), int(Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap), self._text)
+
+
+class _AuraWindow(_OverlayWindow):
+    def __init__(self, screen) -> None:
+        super().__init__(screen)
+        self._sec = 0.0
+
+    def paintEvent(self, _event) -> None:  # type: ignore[override]
+        p, b = QPainter(self), QRectF(self.rect())
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        pulse = (1.0 - math.cos(math.tau * (self._sec % 3.6) / 3.6)) / 2.0
+        d = min(84.0, max(44.0, b.height() * 0.08)) * (1.0 + 0.4 * pulse)
+        shade = QColor(*(round(a + (c - a) * pulse) for a, c in zip(AURA_LOW.getRgb()[:3], AURA_HIGH.getRgb()[:3])))
+        for rect, s, e, op in (
+            (QRectF(0, 0, b.width(), d), b.topLeft(), QPointF(0, d), 1.0),
+            (QRectF(0, b.height() - d, b.width(), d), b.bottomLeft(), QPointF(0, b.height() - d), 0.8),
+            (QRectF(0, 0, d, b.height()), b.topLeft(), QPointF(d, 0), 0.7),
+            (QRectF(b.width() - d, 0, d, b.height()), b.topRight(), QPointF(b.width() - d, 0), 0.7),
+        ):
+            grad = QLinearGradient(s, e)
+            for pos, alpha in ((0.0, 56), (0.35, 22), (1.0, 0)):
+                col = QColor(shade)
+                col.setAlpha(round(alpha * op * (1.0 + 0.7 * pulse)))
+                grad.setColorAt(pos, col)
+            p.fillRect(rect, grad)
+        p.setFont(QFont("Segoe UI", 9, QFont.Weight.DemiBold))
+        bw = min(b.width() - 24, QFontMetricsF(p.font()).horizontalAdvance(BANNER_TEXT) + 28)
+        chip = QRectF(b.center().x() - bw / 2, 34, bw, 34)
+        fill = QLinearGradient(chip.topLeft(), chip.topRight())
+        fill.setColorAt(0, QColor("#9254de"))
+        fill.setColorAt(1, QColor("#7b3dcc"))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(fill)
+        p.drawRoundedRect(chip, 6, 6)
+        p.setPen(QColor("#ffffff"))
+        p.drawText(chip, int(Qt.AlignmentFlag.AlignCenter), BANNER_TEXT)
+
+
+class ComputerUseOverlay(QObject):
+    def __init__(self, app: QApplication) -> None:
+        super().__init__()
+        self._active = False
+        self._windows = [_AuraWindow(s) for s in app.screens()]
+        self._clock = QElapsedTimer()
+        self._timer = QTimer(self, interval=33, timeout=self._tick)
+
+    def set_active(self, active: bool) -> None:
+        self._active = bool(active)
+        if self._active:
+            self._clock.start()
+            self._timer.start()
+        else:
+            self._timer.stop()
+        for w in self._windows:
+            w.show() if self._active else w.hide()
+            if self._active:
+                w.raise_()
+
+    def _tick(self) -> None:
+        sec = self._clock.elapsed() / 1000.0
+        for w in self._windows:
+            w._sec = sec
+            w.update()
+
+    def close(self) -> None:
+        self.set_active(False)
+        for w in self._windows:
+            w.close()
+            w.deleteLater()
+        self._windows.clear()
+
+
+class _PointerWindow(_OverlayWindow):
+    def __init__(self, screen) -> None:
+        super().__init__(screen)
+        self._pt: QPointF | None = None
+
+    def show_physical(self, x: float, y: float) -> None:
+        g, dpr = self._screen.geometry(), max(0.5, float(self._screen.devicePixelRatio() or 1.0))
+        native = QRect(round(g.x() * dpr), round(g.y() * dpr), round(g.width() * dpr), round(g.height() * dpr))
+        if not native.contains(int(x), int(y)):
+            self._pt = None
+            self.hide()
+            return
+        self._pt = QPointF((x - native.x()) / dpr, (y - native.y()) / dpr)
+        if not self.isVisible():
+            self.show()
+        self.raise_()
+        self.update()
+
+    def paintEvent(self, _event) -> None:  # type: ignore[override]
+        if self._pt is None:
+            return
+        p, x, y = QPainter(self), self._pt.x(), self._pt.y()
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        halo = QRadialGradient(QPointF(x + 5, y + 6), 34)
+        for pos, alpha in ((0.0, 110), (0.5, 40), (1.0, 0)):
+            halo.setColorAt(pos, QColor(199, 155, 255, alpha))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(halo)
+        p.drawEllipse(QPointF(x + 5, y + 6), 34, 34)
+        p.translate(x, y)
+        path = QPainterPath()
+        path.addPolygon(QPolygonF([QPointF(0, 0), QPointF(15, 4.5), QPointF(7.2, 8.3), QPointF(4.2, 15)]))
+        path.closeSubpath()
+        p.setPen(QPen(QColor("#ffffff"), 1.8))
+        p.setBrush(QColor("#111111"))
+        p.drawPath(path)
+
+
+class GhostCursor(QObject):
+    def __init__(self, app: QApplication) -> None:
+        super().__init__()
+        self._windows = [_PointerWindow(s) for s in app.screens()]
+        self._cur: QPointF | None = None
+        self._src, self._dst = QPointF(), QPointF()
+        self._clock = QElapsedTimer()
+        self._ease = QEasingCurve(QEasingCurve.Type.OutCubic)
+        self._timer = QTimer(self, interval=16, timeout=self._tick)
+
+    def move_to(self, x: int, y: int) -> None:
+        dst = QPointF(float(x), float(y))
+        if self._cur is None:
+            self._cur = dst
+            for w in self._windows:
+                w.show_physical(x, y)
+            return
+        self._src, self._dst = QPointF(self._cur), dst
+        self._clock.start()
+        self._timer.start()
+
+    def _tick(self) -> None:
+        t = min(1.0, self._clock.elapsed() / 220.0)
+        e = self._ease.valueForProgress(t)
+        self._cur = QPointF(self._src.x() + (self._dst.x() - self._src.x()) * e,
+                            self._src.y() + (self._dst.y() - self._src.y()) * e)
+        for w in self._windows:
+            w.show_physical(self._cur.x(), self._cur.y())
+        if t >= 1.0:
+            self._timer.stop()
+
+    def clear(self) -> None:
+        self._timer.stop()
+        self._cur = None
+        for w in self._windows:
+            w._pt = None
+            w.hide()
+
+    def close(self) -> None:
+        self.clear()
+        for w in self._windows:
+            w.close()
+            w.deleteLater()
+        self._windows.clear()
+
+
+_APP_QSS = """
+QMainWindow, QWidget#Central { background: #141417; color: #f4f4f6; font-family: 'Segoe UI'; }
+QFrame#TopBar { background: #18181d; border-bottom: 1px solid #26262f; }
+QFrame#Composer { background: #1c1c22; border: 1px solid #2d2d38; border-radius: 14px; }
+QLineEdit#PromptInput { background: transparent; border: none; color: #f4f4f6; font-size: 10.5pt; padding: 4px 6px; }
+QPushButton { background: #23232b; color: #e8e8ee; border: 1px solid #32323e; border-radius: 9px; padding: 6px 12px; font-size: 9pt; }
+QPushButton:hover { background: #2c2c36; border-color: #454556; }
+QPushButton:checked { background: #22352a; color: #6ee7b7; border-color: #2f6f4e; }
+QPushButton#PrimaryBtn { background: #8f55dc; color: #ffffff; border: none; font-weight: 600; padding: 7px 16px; }
+QPushButton#PrimaryBtn:hover { background: #a16be8; }
+QPushButton#StopBtn { background: #dc2626; color: #ffffff; border: none; font-weight: 600; padding: 7px 16px; }
+QPushButton#ChipBtn { background: #1c1c22; color: #c7c7d4; border: 1px solid #2c2c38; border-radius: 14px; padding: 6px 14px; }
+QPushButton#ChipBtn:hover { background: #252530; color: #ffffff; border-color: #8f55dc; }
+QScrollArea { border: none; background: transparent; }
+QScrollBar:vertical { width: 8px; background: transparent; }
+QScrollBar::handle:vertical { background: #343442; border-radius: 4px; min-height: 24px; }
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
+"""
+
+
+class MiniOrb(QWidget):
+    """Animated purple orb badge embedded inside the desktop app window."""
+
+    def __init__(self, size: int = 34, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setFixedSize(size, size)
+        self.energy = 0.0
+        self._clock = QElapsedTimer()
+        self._clock.start()
+        self._timer = QTimer(self, interval=33, timeout=self.update)
+
+    def showEvent(self, event) -> None:  # type: ignore[override]
+        super().showEvent(event)
+        self._timer.start()
+
+    def hideEvent(self, event) -> None:  # type: ignore[override]
+        self._timer.stop()
+        super().hideEvent(event)
+
+    def paintEvent(self, _event) -> None:  # type: ignore[override]
+        pad = self.width() * 0.1
+        painter = QPainter(self)
+        paint_orb(painter, QRectF(self.rect()).adjusted(pad, pad, -pad, -pad),
+                  self._clock.elapsed() / 1000.0, energy=self.energy)
+        painter.end()
+
+
+class OpenDiveWindow(QMainWindow):
+    """Native Windows desktop app window for voice + chat + live computer-use feed."""
+
+    goal_submitted = pyqtSignal(str)
+    stop_requested = pyqtSignal()
+    hands_free_toggled = pyqtSignal(bool)
+    voice_hold_started = pyqtSignal()
+    voice_hold_finished = pyqtSignal()
+    muted_toggled = pyqtSignal(bool)
+    login_requested = pyqtSignal()
+    logout_requested = pyqtSignal()
+
+    def __init__(self, *, model_name: str) -> None:
+        super().__init__()
+        self._busy = False
+        self._signed_in = False
+        self._scroll_timer = QTimer(self, singleShot=True, interval=10, timeout=self._scroll_to_bottom)
+        self.setWindowTitle("OpenDive")
+        self.resize(780, 620)
+        self.setMinimumSize(540, 440)
+        self.setStyleSheet(_APP_QSS)
+
+        central = QWidget(objectName="Central")
+        self.setCentralWidget(central)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        # Header bar
+        top = QFrame(objectName="TopBar")
+        top_row = QHBoxLayout(top)
+        top_row.setContentsMargins(18, 12, 18, 12)
+        top_row.setSpacing(10)
+        self._header_orb = MiniOrb(34)
+        top_row.addWidget(self._header_orb)
+        title_col = QVBoxLayout()
+        title_col.setSpacing(1)
+        title = QLabel("OpenDive")
+        title.setFont(QFont("Segoe UI", 12, QFont.Weight.DemiBold))
+        self._subtitle = QLabel(f"{model_name} · Ready")
+        self._subtitle.setStyleSheet("color: #9898a8; font-size: 8.5pt;")
+        title_col.addWidget(title)
+        title_col.addWidget(self._subtitle)
+        top_row.addLayout(title_col)
+        top_row.addStretch()
+
+        self._hf_btn = QPushButton("Mic off", checkable=True)
+        self._hf_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._hf_btn.toggled.connect(self.hands_free_toggled.emit)
+        top_row.addWidget(self._hf_btn)
+
+        self._mute_btn = QPushButton("Mute", checkable=True)
+        self._mute_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._mute_btn.toggled.connect(self.muted_toggled.emit)
+        top_row.addWidget(self._mute_btn)
+
+        self._acct_btn = QPushButton("Sign in with ChatGPT")
+        self._acct_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._acct_btn.clicked.connect(lambda: self.logout_requested.emit() if self._signed_in else self.login_requested.emit())
+        top_row.addWidget(self._acct_btn)
+        root.addWidget(top)
+
+        # Scrollable conversation + activity feed
+        self._scroll = QScrollArea(widgetResizable=True)
+        self._feed_host = QWidget()
+        self._feed_host.setStyleSheet("background: transparent;")
+        self._feed = QVBoxLayout(self._feed_host)
+        self._feed.setContentsMargins(24, 20, 24, 16)
+        self._feed.setSpacing(10)
+
+        self._welcome = QWidget()
+        w_col = QVBoxLayout(self._welcome)
+        w_col.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        w_col.setSpacing(12)
+        self._hero_orb = MiniOrb(84)
+        w_col.addWidget(self._hero_orb, alignment=Qt.AlignmentFlag.AlignCenter)
+        hero = QLabel("Speak or type to control your PC")
+        hero.setFont(QFont("Segoe UI", 16, QFont.Weight.DemiBold))
+        hero.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        sub = QLabel("Hands-free voice is ready. Move your mouse or press Esc anytime to take back control.")
+        sub.setStyleSheet("color: #9898a8; font-size: 9.5pt;")
+        sub.setWordWrap(True)
+        sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        w_col.addWidget(hero)
+        w_col.addWidget(sub)
+        chips = QHBoxLayout()
+        chips.setSpacing(8)
+        for prompt in ("Open Notepad and type hello", "What's on my screen?", "Open Windows Settings"):
+            btn = QPushButton(prompt, objectName="ChipBtn")
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(lambda _c=False, p=prompt: self.goal_submitted.emit(p))
+            chips.addWidget(btn)
+        w_col.addLayout(chips)
+        self._feed.addStretch()
+        self._feed.addWidget(self._welcome)
+        self._feed.addStretch()
+        self._scroll.setWidget(self._feed_host)
+        root.addWidget(self._scroll, 1)
+
+        # Live status banner + composer footer
+        foot = QVBoxLayout()
+        foot.setContentsMargins(20, 4, 20, 18)
+        foot.setSpacing(8)
+        self._live_status = QLabel("")
+        self._live_status.setStyleSheet("color: #c4a1ff; font-size: 9pt; padding-left: 4px;")
+        self._live_status.hide()
+        foot.addWidget(self._live_status)
+
+        composer = QFrame(objectName="Composer")
+        c_row = QHBoxLayout(composer)
+        c_row.setContentsMargins(12, 8, 10, 8)
+        c_row.setSpacing(8)
+        self._input = QLineEdit(objectName="PromptInput", placeholderText="Ask anything or give OpenDive a task…")
+        self._input.returnPressed.connect(self._on_submit)
+        c_row.addWidget(self._input, 1)
+
+        self._ptt_btn = QPushButton("Hold to talk")
+        self._ptt_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._ptt_btn.pressed.connect(self.voice_hold_started.emit)
+        self._ptt_btn.released.connect(self.voice_hold_finished.emit)
+        c_row.addWidget(self._ptt_btn)
+
+        self._send_btn = QPushButton("Send", objectName="PrimaryBtn")
+        self._send_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._send_btn.clicked.connect(self._on_action_btn)
+        c_row.addWidget(self._send_btn)
+        foot.addWidget(composer)
+        root.addLayout(foot)
+
+    def showEvent(self, event) -> None:  # type: ignore[override]
+        super().showEvent(event)
+        apply_dark_titlebar(self)
+
+    def closeEvent(self, event) -> None:  # type: ignore[override]
+        # Keep the floating orb & voice alive when closing the main window; Quit exits completely.
+        event.ignore()
+        self.hide()
+
+    def set_account(self, email: str | None) -> None:
+        self._signed_in = bool(email)
+        self._acct_btn.setText(f"{email} · Sign out" if email else "Sign in with ChatGPT")
+
+    def set_hands_free(self, enabled: bool) -> None:
+        blocked = self._hf_btn.blockSignals(True)
+        self._hf_btn.setChecked(bool(enabled))
+        self._hf_btn.setText("Listening" if enabled else "Mic off")
+        self._hf_btn.blockSignals(blocked)
+
+    def set_muted(self, muted: bool) -> None:
+        blocked = self._mute_btn.blockSignals(True)
+        self._mute_btn.setChecked(bool(muted))
+        self._mute_btn.setText("Unmute" if muted else "Mute")
+        self._mute_btn.blockSignals(blocked)
+
+    def set_state(self, state: str, status_text: str = "") -> None:
+        energy = {"idle": 0.0, "listening": 0.45, "thinking": 0.65, "speaking": 0.9}.get(state, 0.0)
+        self._header_orb.energy = energy
+        if self._hero_orb is not None:
+            self._hero_orb.energy = energy
+        self._busy = state == "thinking"
+        self._send_btn.setText("Stop (Esc)" if self._busy else "Send")
+        self._send_btn.setObjectName("StopBtn" if self._busy else "PrimaryBtn")
+        style = self._send_btn.style()
+        style.unpolish(self._send_btn)
+        style.polish(self._send_btn)
+        if status_text:
+            self._live_status.setText(status_text)
+            self._live_status.show()
+        elif not self._busy:
+            self._live_status.hide()
+
+    def add_message(self, role: str, text: str) -> None:
+        clean = (text or "").strip()
+        if not clean:
+            return
+        if self._welcome is not None:
+            self._welcome.hide()
+            if self._hero_orb is not None:
+                self._hero_orb._timer.stop()
+                self._hero_orb = None
+            welcome, self._welcome = self._welcome, None
+            while self._feed.count():
+                self._feed.takeAt(0)
+            welcome.deleteLater()
+            self._feed.addStretch()
+        bubble = QLabel(clean)
+        bubble.setWordWrap(True)
+        bubble.setTextFormat(Qt.TextFormat.PlainText)
+        bubble.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        bubble.setMaximumWidth(560)
+        is_user = role == "user"
+        bubble.setStyleSheet(
+            "background: #2b1f42; color: #f7f4ff; border: 1px solid #4d357a; border-radius: 14px; padding: 10px 14px; font-size: 10pt;"
+            if is_user else
+            "background: #1d1d24; color: #ececf2; border: 1px solid #2b2b36; border-radius: 14px; padding: 10px 14px; font-size: 10pt;"
+        )
+        row = QHBoxLayout()
+        if is_user:
+            row.addStretch()
+            row.addWidget(bubble)
+        else:
+            row.addWidget(bubble)
+            row.addStretch()
+        self._feed.insertLayout(self._feed.count() - 1, row)
+        self._scroll_timer.start()
+
+    def _scroll_to_bottom(self) -> None:
+        bar = self._scroll.verticalScrollBar()
+        bar.setValue(bar.maximum())
+
+    def _on_action_btn(self) -> None:
+        if self._busy:
+            self.stop_requested.emit()
+        else:
+            self._on_submit()
+
+    def _on_submit(self) -> None:
+        text = self._input.text().strip()
+        if text and not self._busy:
+            self._input.clear()
+            self.goal_submitted.emit(text)

@@ -1,0 +1,11 @@
+PyQt6>=6.7,<7
+pynput>=1.7,<2
+mss>=9,<11
+sounddevice>=0.5,<1
+numpy>=2,<3
+Pillow>=11,<13
+requests>=2.32,<3
+keyring>=25,<26
+python-dotenv>=1.0,<2
+comtypes>=1.4,<2; sys_platform == "win32"
+pywin32>=306; sys_platform == "win32"
