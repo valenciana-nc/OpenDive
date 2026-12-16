@@ -16,7 +16,7 @@ from opendive.voice import Speaker, VoiceListener, transcribe_wav
 from opendive.win32_input import enable_dpi_awareness, setup_windows_app
 
 log = logging.getLogger("opendive")
-ICON_PATH = ROOT / "assets" / "helper_logo.ico"
+ICON_PATH = ROOT / "assets" / "opendive_logo.ico"
 
 
 def _cli_confirm(reason: str, summary: str) -> bool:

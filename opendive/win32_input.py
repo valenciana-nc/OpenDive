@@ -388,4 +388,9 @@ def setup_windows_app(root: Path, icon_path: Path) -> list[Path]:
             created.append(path)
         except Exception:
             continue
+    if created:
+        try:
+            ctypes.windll.shell32.SHChangeNotify(0x08000000, 0x0000, None, None)
+        except Exception:
+            pass
     return created
