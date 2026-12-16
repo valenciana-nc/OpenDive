@@ -21,7 +21,9 @@ class OpenDiveUiTests(unittest.TestCase):
     def test_floating_orb_chat_submit_and_paint(self) -> None:
         orb = FloatingOrb(account_label=lambda: "user@example.com")
         submitted = []
+        hf_events = []
         orb.chat_submitted.connect(submitted.append)
+        orb.hands_free_toggled.connect(hf_events.append)
         try:
             orb.toggle_chat(True)
             self.assertEqual(orb.width(), FloatingOrb.W_OPEN)
@@ -30,13 +32,27 @@ class OpenDiveUiTests(unittest.TestCase):
             self.assertEqual(submitted, ["Open Notepad"])
             self.assertEqual(orb.width(), FloatingOrb.W_CLOSED)
 
-            img = QImage(64, 64, QImage.Format.Format_ARGB32_Premultiplied)
-            img.fill(Qt.GlobalColor.transparent)
-            p = QPainter(img)
-            paint_orb(p, img.rect().toRectF(), 1.2, energy=0.5)
+            # Bottom OpenDive bubble hit zone + play/stop listening toggle
+            self.assertEqual(orb._hit_zone(FloatingOrb.PLAY_BTN_CENTER), "bubble")
+            orb.toggle_listening()
+            orb.set_hands_free(True)
+            orb.toggle_listening()
+            self.assertEqual(hf_events, [True, False])
+
+            # Paint both orb and bottom OpenDive bubble
+            orb.set_hands_free(False)
+            img = orb.grab().toImage()
+            self.assertGreater(img.pixelColor(int(FloatingOrb.PLAY_BTN_CENTER.x()), int(FloatingOrb.PLAY_BTN_CENTER.y())).alpha(), 200)
+            orb.set_hands_free(True)
+            img_listening = orb.grab().toImage()
+            self.assertGreater(img_listening.pixelColor(int(FloatingOrb.PLAY_BTN_CENTER.x()), int(FloatingOrb.PLAY_BTN_CENTER.y())).alpha(), 200)
+
+            p_img = QImage(64, 64, QImage.Format.Format_ARGB32_Premultiplied)
+            p_img.fill(Qt.GlobalColor.transparent)
+            p = QPainter(p_img)
+            paint_orb(p, p_img.rect().toRectF(), 1.2, energy=0.5)
             p.end()
-            # Center pixel should be opaque violet/white, not empty transparent
-            self.assertGreater(img.pixelColor(32, 32).alpha(), 200)
+            self.assertGreater(p_img.pixelColor(32, 32).alpha(), 200)
         finally:
             orb.close()
             orb.deleteLater()

@@ -149,7 +149,7 @@ def _run_desktop(model: str | None, *, background: bool = False) -> int:
                 self._show_window()
             self._setup_tray()
             self._setup_hotkeys()
-            if env_bool("OPENDIVE_VOICE_LISTEN", True) and self._voice.available():
+            if env_bool("OPENDIVE_VOICE_LISTEN", False) and self._voice.available():
                 self._set_hands_free(True)
             if not auth.is_signed_in() and not self._client._use_api_key:
                 self._show_status("Click Add provider to connect ChatGPT or an API key.")
@@ -269,6 +269,8 @@ def _run_desktop(model: str | None, *, background: bool = False) -> int:
                 log.warning("Global hotkeys unavailable: %s", exc)
 
         def _set_hands_free(self, enabled: bool) -> None:
+            if not enabled and self._busy:
+                self._cancel()
             try:
                 ok = self._voice.set_hands_free(enabled and not self._orb.muted)
             except Exception as exc:
@@ -276,6 +278,7 @@ def _run_desktop(model: str | None, *, background: bool = False) -> int:
                 self._show_status(f"Mic error: {exc}")
             self._orb.set_hands_free(ok)
             self._window.set_hands_free(ok)
+            self._show_status("Listening…" if ok else "Paused listening.")
 
         def _on_muted(self, muted: bool) -> None:
             self._window.set_muted(muted)

@@ -66,13 +66,18 @@ class FloatingOrb(QWidget):
     moved = pyqtSignal()
 
     IDLE, LISTENING, THINKING, SPEAKING = "idle", "listening", "thinking", "speaking"
-    W_CLOSED, W_OPEN, HEIGHT = 48, 360, 48
+    W_CLOSED, W_OPEN, HEIGHT = 132, 360, 84
+    ORB_Y = 24
+    BUBBLE_RECT = QRectF(8, 52, 116, 28)
+    PLAY_BTN_CENTER = QPointF(110, 66)
+    PLAY_BTN_R = 10.0
 
     def __init__(self, *, account_label=lambda: None) -> None:
         super().__init__()
         self._account_label = account_label
         self.state, self.hands_free, self.muted = self.IDLE, False, False
         self._chat_open = self._dragging = self._hold_active = False
+        self._press_zone: str | None = None
         self._drag_offset: QPoint | None = None
         self._press_global: QPointF | None = None
 
@@ -88,7 +93,7 @@ class FloatingOrb(QWidget):
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
-        self.setToolTip("Click to type · Hold to speak · Right-click for menu")
+        self.setToolTip("Click orb to type · Click OpenDive ▶ to listen · Right-click for menu")
         self.setWindowTitle("OpenDive")
 
         self._input = QLineEdit(self, placeholderText="Ask or tell OpenDive what to do…")
@@ -97,6 +102,19 @@ class FloatingOrb(QWidget):
         self._input.returnPressed.connect(self._submit)
         self._input.installEventFilter(self)
         self._input.hide()
+
+    def _orb_center(self) -> QPointF:
+        return QPointF(24.0 if self._chat_open else self.W_CLOSED / 2.0, float(self.ORB_Y))
+
+    def _hit_zone(self, pos: QPointF) -> str | None:
+        if self.BUBBLE_RECT.contains(pos):
+            return "bubble"
+        c = self._orb_center()
+        if math.hypot(pos.x() - c.x(), pos.y() - c.y()) <= 22.0:
+            return "orb"
+        if self._chat_open and pos.y() <= 46:
+            return "chat"
+        return None
 
     def set_state(self, state: str) -> None:
         self.state = state
@@ -118,7 +136,7 @@ class FloatingOrb(QWidget):
         self._chat_open = target
         self.setFixedSize(self.W_OPEN if target else self.W_CLOSED, self.HEIGHT)
         if target:
-            self._input.setGeometry(50, 8, self.W_OPEN - 64, self.HEIGHT - 16)
+            self._input.setGeometry(50, 8, self.W_OPEN - 64, 32)
             self._input.clear()
             self._input.show()
             self.activateWindow()
@@ -154,13 +172,18 @@ class FloatingOrb(QWidget):
 
     def mousePressEvent(self, event) -> None:  # type: ignore[override]
         if event.button() == Qt.MouseButton.LeftButton:
+            zone = self._hit_zone(event.position())
+            if zone is None:
+                return
+            self._press_zone = zone
             self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
             self._press_global, self._dragging, self._hold_active = event.globalPosition(), False, False
-            if event.position().x() <= self.HEIGHT:
+            if zone == "orb":
                 self._hold_timer.start()
             event.accept()
         elif event.button() == Qt.MouseButton.RightButton:
-            self._show_menu(event.globalPosition().toPoint())
+            if self._hit_zone(event.position()) is not None:
+                self._show_menu(event.globalPosition().toPoint())
             event.accept()
 
     def mouseMoveEvent(self, event) -> None:  # type: ignore[override]
@@ -178,14 +201,20 @@ class FloatingOrb(QWidget):
             if self._hold_active:
                 self._hold_active = False
                 self.voice_hold_finished.emit()
-            elif not self._dragging and event.position().x() <= self.HEIGHT:
-                self.toggle_chat()
-            self._drag_offset = self._press_global = None
+            elif not self._dragging:
+                if self._press_zone == "bubble":
+                    self.toggle_listening()
+                elif self._press_zone == "orb":
+                    self.toggle_chat()
+            self._drag_offset = self._press_global = self._press_zone = None
             self._dragging = False
             event.accept()
 
+    def toggle_listening(self) -> None:
+        self.hands_free_toggled.emit(not self.hands_free)
+
     def _on_hold(self) -> None:
-        if self._drag_offset is not None and not self._dragging:
+        if self._drag_offset is not None and not self._dragging and self._press_zone == "orb":
             self._hold_active = True
             self.voice_hold_started.emit()
 
@@ -214,18 +243,49 @@ class FloatingOrb(QWidget):
         t, p = self._clock.elapsed() / 1000.0, QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         if self._chat_open:
-            pill = QRectF(1, 2, self.width() - 2, self.height() - 4)
+            pill = QRectF(1, 2, self.width() - 2, 44)
             p.setBrush(QColor(255, 255, 255, 245))
             p.setPen(QPen(QColor("#cccccc"), 1.0))
             p.drawRoundedRect(pill, pill.height() / 2, pill.height() / 2)
-        energy = {self.IDLE: 0.15 if self.hands_free else 0.0, self.LISTENING: 0.45,
-                  self.THINKING: 0.65, self.SPEAKING: 0.9}.get(self.state, 0.0)
+
+        listening_active = self.hands_free or self.state == self.LISTENING
+        energy = {self.IDLE: 0.25 if listening_active else 0.0, self.LISTENING: 0.55,
+                  self.THINKING: 0.70, self.SPEAKING: 0.9}.get(self.state, 0.0)
+        c = self._orb_center()
         r = 17.5 * (1.0 + 0.025 * math.sin(t * (4.0 if energy > 0.2 else 1.5)))
-        paint_orb(p, QRectF(24 - r, 24 - r, r * 2, r * 2), t, energy=energy)
-        if self.state != self.IDLE or self.hands_free:
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor("#8f55dc" if self.state != self.IDLE else "#22c55e"))
-            p.drawEllipse(QPointF(37, 37), 3.5, 3.5)
+        paint_orb(p, QRectF(c.x() - r, c.y() - r, r * 2, r * 2), t, energy=energy)
+
+        # Rounded bubble underneath the orb: "OpenDive" + circular play (▶) / stop (■) icon
+        br = self.BUBBLE_RECT
+        p.setBrush(QColor(22, 22, 28, 240))
+        border_col = QColor("#9b6bff") if listening_active else QColor("#363645")
+        p.setPen(QPen(border_col, 1.2))
+        p.drawRoundedRect(br, br.height() / 2, br.height() / 2)
+
+        p.setFont(QFont("Segoe UI", 9, QFont.Weight.DemiBold))
+        p.setPen(QColor("#f4f4f6"))
+        text_rect = QRectF(br.left() + 12, br.top(), br.width() - 36, br.height())
+        p.drawText(text_rect, int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft), "OpenDive")
+
+        # Circular play / stop button inside the right side of the bubble
+        bc = self.PLAY_BTN_CENTER
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#8f55dc") if listening_active else QColor("#2f2f3c"))
+        p.drawEllipse(bc, self.PLAY_BTN_R, self.PLAY_BTN_R)
+
+        p.setBrush(QColor("#ffffff"))
+        if listening_active:
+            # Square icon = currently listening (click to stop)
+            p.drawRoundedRect(QRectF(bc.x() - 3.6, bc.y() - 3.6, 7.2, 7.2), 1.4, 1.4)
+        else:
+            # Play arrow icon = click to start listening
+            tri = QPolygonF([
+                QPointF(bc.x() - 2.6, bc.y() - 4.2),
+                QPointF(bc.x() + 4.4, bc.y()),
+                QPointF(bc.x() - 2.6, bc.y() + 4.2),
+            ])
+            p.drawPolygon(tri)
+        p.end()
 
 
 class _OverlayWindow(QWidget):
