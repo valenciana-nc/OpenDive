@@ -62,8 +62,10 @@ class OpenDiveUiTests(unittest.TestCase):
         orb = FloatingOrb()
         pill = StatusPill()
         try:
+            orb.move(200, 12)
             pill.set_text("Working on it…", orb)
             self.assertTrue(pill.isVisible())
+            self.assertGreaterEqual(pill.y(), orb.frameGeometry().bottom())
             pill.reanchor(orb)
             pill.set_text("")
             self.assertFalse(pill.isVisible())

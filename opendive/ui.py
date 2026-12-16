@@ -311,7 +311,7 @@ class _OverlayWindow(QWidget):
 
 
 class StatusPill(_OverlayWindow):
-    """Floating preview chip anchored directly above the orb."""
+    """Floating preview chip anchored near the orb (below when at top, above otherwise)."""
 
     def __init__(self) -> None:
         super().__init__(None)
@@ -320,7 +320,12 @@ class StatusPill(_OverlayWindow):
 
     def reanchor(self, anchor: QWidget) -> None:
         g = anchor.frameGeometry()
-        self.move(g.center().x() - self.width() // 2, g.top() - self.height() - 8)
+        screen = anchor.screen() or QApplication.primaryScreen()
+        top_limit = screen.availableGeometry().top() + 8 if screen is not None else 8
+        y = g.top() - self.height() - 8
+        if y < top_limit:
+            y = g.bottom() + 8
+        self.move(g.center().x() - self.width() // 2, y)
 
     def set_text(self, text: str, anchor: QWidget | None = None) -> None:
         self._text = " ".join((text or "").split())[:220]

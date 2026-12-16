@@ -142,7 +142,7 @@ def _run_desktop(model: str | None, *, background: bool = False) -> int:
             screen = app.primaryScreen()
             if screen:
                 g = screen.availableGeometry()
-                self._orb.move(g.center().x() - self._orb.width() // 2, g.bottom() - self._orb.height() - 12)
+                self._orb.move(g.center().x() - self._orb.width() // 2, g.top() + 12)
             self._refresh_account()
             self._orb.show()
             if not background:
