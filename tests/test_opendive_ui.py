@@ -53,7 +53,11 @@ class OpenDiveUiTests(unittest.TestCase):
             p = QPainter(p_img)
             paint_orb(p, p_img.rect().toRectF(), 1.2, energy=0.5)
             p.end()
-            self.assertGreater(p_img.pixelColor(32, 32).alpha(), 200)
+            center_col = p_img.pixelColor(32, 32)
+            self.assertGreater(center_col.alpha(), 200)
+            self.assertGreater(center_col.red(), 235)
+            self.assertGreater(center_col.green(), 235)
+            self.assertGreater(center_col.blue(), 235)
         finally:
             orb.close()
             orb.deleteLater()

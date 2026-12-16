@@ -4,24 +4,35 @@ from __future__ import annotations
 import math
 
 from PyQt6.QtCore import QEasingCurve, QElapsedTimer, QEvent, QObject, QPoint, QPointF, QRect, QRectF, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QColor, QFont, QFontMetrics, QFontMetricsF, QLinearGradient, QPainter, QPainterPath, QPen, QPolygonF, QRadialGradient
+from PyQt6.QtGui import QColor, QFont, QFontMetrics, QFontMetricsF, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QPolygonF, QRadialGradient
 from PyQt6.QtWidgets import (
     QApplication, QDialog, QFormLayout, QFrame, QHBoxLayout, QLabel, QLineEdit,
     QMainWindow, QMenu, QPushButton, QScrollArea, QVBoxLayout, QWidget,
 )
 
-from . import DEFAULT_MODEL, env
+from . import DEFAULT_MODEL, ROOT, env
 from .client import validate_base_url
 from .win32_input import apply_dark_titlebar, exclude_from_capture
 
 AURA_LOW, AURA_HIGH = QColor("#c79bff"), QColor("#b478ff")
 BANNER_TEXT = "OpenDive is using your computer  ·  Move mouse or Esc to stop"
+_ORB_MARK_CACHE: QPixmap | None = None
+
+
+def _orb_mark_pixmap() -> QPixmap:
+    """Lazily load the transparent white OpenDive cursor mark for embedding inside the orb."""
+    global _ORB_MARK_CACHE
+    if _ORB_MARK_CACHE is None:
+        path = ROOT / "assets" / "opendive_mark_white.png"
+        _ORB_MARK_CACHE = QPixmap(str(path)) if path.exists() else QPixmap()
+    return _ORB_MARK_CACHE
 
 
 def paint_orb(painter: QPainter, rect: QRectF, seconds: float, *, energy: float = 0.0) -> None:
-    """Luminous violet glass orb with soft animated sheen."""
+    """Luminous violet glass orb with the white OpenDive cursor mark centered inside."""
     painter.save()
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
     radius = min(rect.width(), rect.height()) / 2.0
     painter.translate(rect.center())
     painter.scale(radius, radius)
@@ -34,16 +45,20 @@ def paint_orb(painter: QPainter, rect: QRectF, seconds: float, *, energy: float 
     painter.drawEllipse(QRectF(-1.25, -1.20, 2.5, 2.5))
 
     body = QLinearGradient(-0.15, -1.0, 0.2, 1.0)
-    for pos, col in ((0.0, "#ffffff"), (0.25, "#f5ebff"), (0.58, "#cfa6fa"), (1.0, "#8f55dc")):
+    for pos, col in ((0.0, "#e2c9ff"), (0.28, "#b782f7"), (0.65, "#8f52e0"), (1.0, "#682ec0")):
         body.setColorAt(pos, QColor(col))
     painter.setBrush(body)
     painter.drawEllipse(QRectF(-1.0, -1.0, 2.0, 2.0))
 
     spec = QRadialGradient(-0.25 + math.sin(seconds * 1.1) * 0.16, -0.45 + math.cos(seconds * 0.9) * 0.08, 0.85)
-    for pos, alpha in ((0.0, 195), (0.4, 70), (1.0, 0)):
+    for pos, alpha in ((0.0, 140), (0.45, 45), (1.0, 0)):
         spec.setColorAt(pos, QColor(255, 255, 255, alpha))
     painter.setBrush(spec)
     painter.drawEllipse(QRectF(-1.0, -1.0, 2.0, 2.0))
+
+    mark = _orb_mark_pixmap()
+    if not mark.isNull():
+        painter.drawPixmap(QRectF(-0.56, -0.56, 1.12, 1.12), mark, QRectF(mark.rect()))
 
     painter.setBrush(Qt.BrushStyle.NoBrush)
     painter.setPen(QPen(QColor(255, 255, 255, 220), 0.04))
