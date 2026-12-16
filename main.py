@@ -87,11 +87,12 @@ def _run_desktop(model: str | None, *, background: bool = False) -> int:
             self._provider_dialog: ProviderDialog | None = None
             self._speaker = Speaker()
             self._speak_replies = env_bool("OPENDIVE_SPEAK_REPLIES", False)
+            self._dark = env("OPENDIVE_THEME", "light").lower() == "dark"
             self._client = CodexClient(model=model)
-            self._window = OpenDiveWindow(model_name=self._client.model)
+            self._window = OpenDiveWindow(model_name=self._client.model, dark=self._dark)
             self._window.setWindowIcon(icon)
-            self._orb = FloatingOrb(account_label=self._account_email)
-            self._pill = StatusPill()
+            self._orb = FloatingOrb(account_label=self._account_email, dark=self._dark)
+            self._pill = StatusPill(dark=self._dark)
             self._overlay = ComputerUseOverlay(app)
             self._cursor = GhostCursor(app)
             self._hide_timer = QTimer(self)
@@ -127,6 +128,7 @@ def _run_desktop(model: str | None, *, background: bool = False) -> int:
             self._window.voice_hold_finished.connect(self._stop_ptt)
             self._window.muted_toggled.connect(self._orb.set_muted)
             self._window.provider_requested.connect(self._open_provider_dialog)
+            self._window.dark_mode_toggled.connect(self._set_dark_mode)
 
             self._orb.open_app_requested.connect(self._show_window)
             self._orb.chat_submitted.connect(self._start_goal)
@@ -134,6 +136,7 @@ def _run_desktop(model: str | None, *, background: bool = False) -> int:
             self._orb.voice_hold_finished.connect(self._stop_ptt)
             self._orb.hands_free_toggled.connect(self._set_hands_free)
             self._orb.muted_changed.connect(self._on_muted)
+            self._orb.dark_mode_toggled.connect(self._set_dark_mode)
             self._orb.login_requested.connect(self._start_login)
             self._orb.logout_requested.connect(self._sign_out)
             self._orb.quit_requested.connect(self.shutdown)
@@ -167,7 +170,9 @@ def _run_desktop(model: str | None, *, background: bool = False) -> int:
                 self._provider_dialog.set_chatgpt_account(email)
 
         def _open_provider_dialog(self) -> None:
-            dlg = ProviderDialog(email=self._account_email(), model=self._client.model, parent=self._window)
+            dlg = ProviderDialog(
+                email=self._account_email(), model=self._client.model, dark=self._dark, parent=self._window
+            )
             self._provider_dialog = dlg
             dlg.chatgpt_login_requested.connect(self._start_login)
             dlg.chatgpt_use_requested.connect(self._use_chatgpt_provider)
@@ -200,6 +205,15 @@ def _run_desktop(model: str | None, *, background: bool = False) -> int:
             self._window.show()
             self._window.raise_()
             self._window.activateWindow()
+
+        def _set_dark_mode(self, dark: bool) -> None:
+            self._dark = bool(dark)
+            self._window.set_dark_mode(self._dark)
+            self._orb.set_dark_mode(self._dark)
+            self._pill.set_dark_mode(self._dark)
+            if self._provider_dialog is not None:
+                self._provider_dialog.set_dark_mode(self._dark)
+            save_env({"OPENDIVE_THEME": "dark" if self._dark else "light"})
 
         def _set_state(self, state: str) -> None:
             self._orb.set_state(state)

@@ -98,9 +98,22 @@ class OpenDiveUiTests(unittest.TestCase):
         win = OpenDiveWindow(model_name="gpt-6.1-terra")
         goals = []
         provider_clicks = []
+        theme_events = []
         win.goal_submitted.connect(goals.append)
         win.provider_requested.connect(lambda: provider_clicks.append(True))
+        win.dark_mode_toggled.connect(theme_events.append)
         try:
+            self.assertFalse(win._dark)
+            self.assertEqual(win._theme_btn.text(), "Dark mode")
+            self.assertIn("#ffffff", win.styleSheet())
+            win._theme_btn.click()
+            self.assertEqual(theme_events, [True])
+            win.set_dark_mode(True)
+            self.assertEqual(win._theme_btn.text(), "Light mode")
+            self.assertIn("#141417", win.styleSheet())
+            win.set_dark_mode(False)
+            self.assertEqual(win._theme_btn.text(), "Dark mode")
+
             self.assertEqual(win._provider_btn.text(), "Add provider")
             win._provider_btn.click()
             self.assertEqual(provider_clicks, [True])

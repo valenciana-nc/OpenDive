@@ -328,18 +328,23 @@ def launch(target: str) -> None:
 APP_USER_MODEL_ID = "OpenDive.Desktop"
 
 
-def apply_dark_titlebar(widget) -> None:
-    """Match the native Windows 11 title bar to OpenDive's dark chrome."""
+def apply_window_theme(widget, dark: bool = False) -> None:
+    """Match the native Windows 11 title bar to OpenDive's light or dark chrome."""
     if not _is_windows_gui():
         return
     try:
         hwnd = ctypes.c_void_p(int(widget.winId()))
-        dark = ctypes.c_int(1)
-        ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(dark), 4)
-        caption = ctypes.c_uint(0x171414)  # BGR for #141417
+        flag = ctypes.c_int(1 if dark else 0)
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(flag), 4)
+        caption = ctypes.c_uint(0x171414 if dark else 0xFFFFFF)  # BGR: #141417 dark, #ffffff light
         ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 35, ctypes.byref(caption), 4)
     except Exception:
         pass
+
+
+def apply_dark_titlebar(widget) -> None:
+    """Backwards-compatible wrapper for dark Windows 11 title bar styling."""
+    apply_window_theme(widget, dark=True)
 
 
 def setup_windows_app(root: Path, icon_path: Path) -> list[Path]:
