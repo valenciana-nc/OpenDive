@@ -32,7 +32,8 @@ class OpenDiveUiTests(unittest.TestCase):
             self.assertEqual(submitted, ["Open Notepad"])
             self.assertEqual(orb.width(), FloatingOrb.W_CLOSED)
 
-            # Bottom OpenDive bubble hit zone + play/stop listening toggle
+            # Bottom OpenDive bubble hit zone + play/stop listening toggle + orb touches bubble
+            self.assertGreaterEqual(FloatingOrb.ORB_Y + FloatingOrb.ORB_R, FloatingOrb.BUBBLE_RECT.top())
             self.assertEqual(orb._hit_zone(FloatingOrb.PLAY_BTN_CENTER), "bubble")
             orb.toggle_listening()
             orb.set_hands_free(True)

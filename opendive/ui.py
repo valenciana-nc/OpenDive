@@ -66,10 +66,11 @@ class FloatingOrb(QWidget):
     moved = pyqtSignal()
 
     IDLE, LISTENING, THINKING, SPEAKING = "idle", "listening", "thinking", "speaking"
-    W_CLOSED, W_OPEN, HEIGHT = 132, 360, 84
-    ORB_Y = 24
-    BUBBLE_RECT = QRectF(8, 52, 116, 28)
-    PLAY_BTN_CENTER = QPointF(110, 66)
+    W_CLOSED, W_OPEN, HEIGHT = 132, 360, 90
+    ORB_R = 26.0
+    ORB_Y = 33.0
+    BUBBLE_RECT = QRectF(8, 58, 116, 28)
+    PLAY_BTN_CENTER = QPointF(110, 72)
     PLAY_BTN_R = 10.0
 
     def __init__(self, *, account_label=lambda: None) -> None:
@@ -104,15 +105,15 @@ class FloatingOrb(QWidget):
         self._input.hide()
 
     def _orb_center(self) -> QPointF:
-        return QPointF(24.0 if self._chat_open else self.W_CLOSED / 2.0, float(self.ORB_Y))
+        return QPointF(31.0 if self._chat_open else self.W_CLOSED / 2.0, self.ORB_Y)
 
     def _hit_zone(self, pos: QPointF) -> str | None:
         if self.BUBBLE_RECT.contains(pos):
             return "bubble"
         c = self._orb_center()
-        if math.hypot(pos.x() - c.x(), pos.y() - c.y()) <= 22.0:
+        if math.hypot(pos.x() - c.x(), pos.y() - c.y()) <= self.ORB_R + 2.0:
             return "orb"
-        if self._chat_open and pos.y() <= 46:
+        if self._chat_open and 6.0 <= pos.y() <= 60.0:
             return "chat"
         return None
 
@@ -136,7 +137,7 @@ class FloatingOrb(QWidget):
         self._chat_open = target
         self.setFixedSize(self.W_OPEN if target else self.W_CLOSED, self.HEIGHT)
         if target:
-            self._input.setGeometry(50, 8, self.W_OPEN - 64, 32)
+            self._input.setGeometry(64, 17, self.W_OPEN - 80, 32)
             self._input.clear()
             self._input.show()
             self.activateWindow()
@@ -243,19 +244,14 @@ class FloatingOrb(QWidget):
         t, p = self._clock.elapsed() / 1000.0, QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         if self._chat_open:
-            pill = QRectF(1, 2, self.width() - 2, 44)
+            pill = QRectF(5, 7, self.width() - 10, 52)
             p.setBrush(QColor(255, 255, 255, 245))
             p.setPen(QPen(QColor("#cccccc"), 1.0))
             p.drawRoundedRect(pill, pill.height() / 2, pill.height() / 2)
 
         listening_active = self.hands_free or self.state == self.LISTENING
-        energy = {self.IDLE: 0.25 if listening_active else 0.0, self.LISTENING: 0.55,
-                  self.THINKING: 0.70, self.SPEAKING: 0.9}.get(self.state, 0.0)
-        c = self._orb_center()
-        r = 17.5 * (1.0 + 0.025 * math.sin(t * (4.0 if energy > 0.2 else 1.5)))
-        paint_orb(p, QRectF(c.x() - r, c.y() - r, r * 2, r * 2), t, energy=energy)
 
-        # Rounded bubble underneath the orb: "OpenDive" + circular play (▶) / stop (■) icon
+        # Rounded bubble directly beneath the orb: "OpenDive" + circular play (▶) / stop (■) icon
         br = self.BUBBLE_RECT
         p.setBrush(QColor(22, 22, 28, 240))
         border_col = QColor("#9b6bff") if listening_active else QColor("#363645")
@@ -285,6 +281,13 @@ class FloatingOrb(QWidget):
                 QPointF(bc.x() - 2.6, bc.y() + 4.2),
             ])
             p.drawPolygon(tri)
+
+        # Floating purple orb drawn on top so its full circular rim rests flush against the bubble
+        energy = {self.IDLE: 0.25 if listening_active else 0.0, self.LISTENING: 0.55,
+                  self.THINKING: 0.70, self.SPEAKING: 0.9}.get(self.state, 0.0)
+        c = self._orb_center()
+        r = self.ORB_R * (1.0 + 0.025 * math.sin(t * (4.0 if energy > 0.2 else 1.5)))
+        paint_orb(p, QRectF(c.x() - r, c.y() - r, r * 2, r * 2), t, energy=energy)
         p.end()
 
 
