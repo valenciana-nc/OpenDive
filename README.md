@@ -71,6 +71,37 @@ $env:QT_QPA_PLATFORM = "offscreen"
 .\.venv\Scripts\python.exe -m pytest tests -q
 ```
 
+### Optional live test window
+
+The normal screenshot loop remains the default. For a supervised experiment, use an exact,
+unique title of a visible disposable Windows test window. Live mode requires the OpenAI API key
+provider with the standard endpoint and access to `gpt-realtime-2.1` (or pass
+`--model gpt-realtime-2`). Select that provider in OpenDive, or set `OPENAI_API_KEY` and
+`OPENDIVE_USE_API_KEY=1` in the environment. API charges may apply.
+
+Run one task from an interactive terminal, or omit the goal to use the orb with typed or voice commands.
+
+```powershell
+.\.venv\Scripts\python.exe main.py --live-window "My Test Window" "Click the green square"
+.\.venv\Scripts\python.exe main.py --live-window "My Test Window"
+```
+
+Check the title and process ID on the permission prompt. After approving, focus that window within
+10 seconds, then leave the mouse alone. The capture indicator stays visible while the window is sampled.
+Press Esc or move the mouse to cancel. Existing local website shortcuts still run before screen mode.
+The voice pipeline is unchanged. The vision session receives the goal, action context and changing client images.
+
+OpenDive uses one [OpenAI Realtime WebSocket](https://developers.openai.com/api/docs/guides/voice-websockets)
+per goal with [image input and text decisions](https://developers.openai.com/api/docs/guides/realtime-conversations#image-inputs).
+It supports a single left click or one basic navigation, digit, Space, Backspace, Delete or Enter key per
+changed frame. Apps must render their client via Windows PrintWindow. Blank, unsupported, unfocused,
+renamed, moved or resized windows stop the task. The experimental mode may stop on animations or a
+slow response. See [safety limits](SECURITY.md) and the [offline Windows comparison](benchmarks/README.md).
+
+ChatGPT sign-in, custom endpoints and ordinary Responses streaming use the screenshot path.
+An unavailable live provider stops the task. To return to the default monitor capture, start again
+without `--live-window`. Review the wider capture scope first.
+
 ## License
 
 OpenDive is released under the [MIT License](LICENSE).
