@@ -181,9 +181,9 @@ class ClientTests(unittest.TestCase):
     def test_sse_streaming_parses_deltas_and_honors_abort(self) -> None:
         payload = json.dumps({"kind": "answer", "say": "Four.", "actions": []})
         lines = [
-            f"data: {json.dumps({'type': 'response.output_text.delta', 'delta': payload[:12]})}",
-            f"data: {json.dumps({'type': 'response.output_text.delta', 'delta': payload[12:]})}",
-            "data: [DONE]",
+            f"data: {json.dumps({'type': 'response.output_text.delta', 'delta': payload[:12]})}".encode("utf-8"),
+            f"data: {json.dumps({'type': 'response.output_text.delta', 'delta': payload[12:]})}".encode("utf-8"),
+            b"data: [DONE]",
         ]
         resp = MagicMock()
         resp.iter_lines.return_value = iter(lines)

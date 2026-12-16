@@ -369,7 +369,7 @@ def _run_desktop(model: str | None, *, background: bool = False) -> int:
             self._pill.set_text(text, self._orb)
             self._window.set_state(self._orb.state, text)
 
-        def _on_reply(self, text: str, _ok: bool) -> None:
+        def _on_reply(self, text: str, ok: bool) -> None:
             self._busy = False
             self._on_computer_use(False)
             self._cursor.clear()
@@ -378,7 +378,7 @@ def _run_desktop(model: str | None, *, background: bool = False) -> int:
             self._set_state(FloatingOrb.IDLE)
             self._show_status(text)
             self._hide_timer.start(max(5000, min(16000, 2500 + 55 * len(text))))
-            if self._speak_replies and not self._orb.muted and not self._abort.is_set():
+            if ok and self._speak_replies and not self._orb.muted and not self._abort.is_set():
                 self._set_state(FloatingOrb.SPEAKING)
                 self._speaker.speak(text, on_done=self.sig_speech_done.emit)
 

@@ -226,11 +226,12 @@ def _extract_output(payload: dict[str, Any]) -> str:
 
 def _read_sse_text(resp: requests.Response, abort: Callable[[], bool]) -> str:
     deltas, done = [], []
-    for line in resp.iter_lines(decode_unicode=True):
+    for raw_line in resp.iter_lines():
         if abort():
             raise CancelledError("Stopped by user.")
-        if not line:
+        if not raw_line:
             continue
+        line = raw_line.decode("utf-8", errors="replace") if isinstance(raw_line, (bytes, bytearray)) else str(raw_line)
         if not line.startswith("data:"):
             if line.strip().startswith("{"):
                 return _extract_output(json.loads(line.strip()))
