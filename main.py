@@ -86,7 +86,7 @@ def _run_desktop(model: str | None, *, background: bool = False) -> int:
             self._restore_window = False
             self._provider_dialog: ProviderDialog | None = None
             self._speaker = Speaker()
-            self._speak_replies = env_bool("OPENDIVE_SPEAK_REPLIES", True)
+            self._speak_replies = env_bool("OPENDIVE_SPEAK_REPLIES", False)
             self._client = CodexClient(model=model)
             self._window = OpenDiveWindow(model_name=self._client.model)
             self._window.setWindowIcon(icon)
