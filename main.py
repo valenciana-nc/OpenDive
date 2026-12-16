@@ -26,35 +26,93 @@ def _cli_confirm(reason: str, summary: str) -> bool:
     return ans.strip().lower() in {"y", "yes"}
 
 
-def _run_cli(goal: str, *, model: str | None) -> int:
+def _approval_box(reason: str, summary: str, abort: threading.Event) -> bool:
+    from PyQt6.QtCore import Qt, QTimer
+    from PyQt6.QtWidgets import QMessageBox
+
+    if abort.is_set():
+        return False
+    box = QMessageBox()
+    box.setWindowTitle("Allow OpenDive action")
+    box.setTextFormat(Qt.TextFormat.PlainText)
+    box.setText(f"{reason}\n\n{summary}")
+    box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+    box.setDefaultButton(QMessageBox.StandardButton.No)
+    timer = QTimer(box)
+    timer.timeout.connect(lambda: box.reject() if abort.is_set() else None)
+    timer.start(50)
+    try:
+        return box.exec() == QMessageBox.StandardButton.Yes and not abort.is_set()
+    finally:
+        timer.stop()
+
+
+def _run_cli(goal: str, *, model: str | None, live_window: str | None = None) -> int:
     enable_dpi_awareness()
+    abort = threading.Event()
+    app = pill = listener = None
+
+    def approve_live(reason, summary):
+        nonlocal app, pill, listener
+        if not sys.stdin.isatty():
+            return False
+        if app is None:
+            from pynput import keyboard
+            from PyQt6.QtWidgets import QApplication
+            from opendive.ui import StatusPill
+
+            app = QApplication.instance() or QApplication([])
+            app.setQuitOnLastWindowClosed(False)
+            pill = StatusPill()
+            pill.move(20, 20)
+            listener = keyboard.Listener(on_press=lambda key: abort.set() if key == keyboard.Key.esc else None)
+            listener.start()
+        return _approval_box(reason, summary, abort)
+
+    def on_event(kind, value):
+        if kind in {"status", "thinking", "timing"}:
+            print(f"[{kind}] {value}", flush=True)
+        if pill is not None and kind in {"status", "capture"}:
+            if kind == "capture":
+                value = f"Live capture - Esc to stop - {value}" if value else ""
+                print("[capture] " + ("active" if value else "off"), flush=True)
+            pill.set_text(value)
+            app.processEvents()
+
+    def should_abort():
+        if app is not None:
+            app.processEvents()
+        return abort.is_set()
+
     agent = SkydiveAgent(
         client=CodexClient(model=model),
         capture=ScreenCapture(max_edge=int(env("OPENDIVE_MAX_EDGE", "1280"))),
-        confirm=_cli_confirm,
+        confirm=approve_live if live_window is not None else _cli_confirm,
+        live_window=live_window,
         max_steps=int(env("OPENDIVE_MAX_STEPS", "25")),
         timeout_s=float(env("OPENDIVE_TIMEOUT_SEC", "180")),
     )
-    abort = threading.Event()
     try:
-        report = agent.run(
-            goal,
-            should_abort=abort.is_set,
-            on_event=lambda k, v: print(f"[{k}] {v}", flush=True) if k in {"status", "thinking"} else None,
-        )
+        report = agent.run(goal, should_abort=should_abort, on_event=on_event)
         print(json.dumps(asdict(report), ensure_ascii=True))
         return 0 if report.ok else 1
     except KeyboardInterrupt:
         abort.set()
         return 130
+    finally:
+        if listener is not None:
+            listener.stop()
+        if pill is not None:
+            pill.close()
 
 
-def _run_desktop(model: str | None, *, background: bool = False) -> int:
+def _run_desktop(model: str | None, *, background: bool = False, live_window: str | None = None) -> int:
     enable_dpi_awareness()
-    setup_windows_app(ROOT, ICON_PATH)
+    if live_window is None:
+        setup_windows_app(ROOT, ICON_PATH)
     from PyQt6.QtCore import QObject, QTimer, pyqtSignal, pyqtSlot
     from PyQt6.QtGui import QIcon
-    from PyQt6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
+    from PyQt6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
     from opendive.ui import ComputerUseOverlay, FloatingOrb, GhostCursor, OpenDiveWindow, ProviderDialog, StatusPill
 
     app = QApplication(sys.argv)
@@ -69,6 +127,7 @@ def _run_desktop(model: str | None, *, background: bool = False) -> int:
         sig_status = pyqtSignal(str)
         sig_reply = pyqtSignal(str, bool)
         sig_cu = pyqtSignal(bool)
+        sig_capture = pyqtSignal(str)
         sig_cursor = pyqtSignal(int, int)
         sig_cursor_clear = pyqtSignal()
         sig_approval = pyqtSignal(object)
@@ -104,6 +163,7 @@ def _run_desktop(model: str | None, *, background: bool = False) -> int:
                 client=self._client,
                 capture=ScreenCapture(max_edge=int(env("OPENDIVE_MAX_EDGE", "1280"))),
                 confirm=self._confirm,
+                live_window=live_window,
                 max_steps=int(env("OPENDIVE_MAX_STEPS", "25")),
                 timeout_s=float(env("OPENDIVE_TIMEOUT_SEC", "180")),
             )
@@ -116,6 +176,7 @@ def _run_desktop(model: str | None, *, background: bool = False) -> int:
             self.sig_status.connect(self._show_status)
             self.sig_reply.connect(self._on_reply)
             self.sig_cu.connect(self._on_computer_use)
+            self.sig_capture.connect(self._on_capture)
             self.sig_cursor.connect(self._cursor.move_to)
             self.sig_cursor_clear.connect(self._cursor.clear)
             self.sig_approval.connect(self._show_approval)
@@ -416,6 +477,10 @@ def _run_desktop(model: str | None, *, background: bool = False) -> int:
                     self.sig_status.emit(val)
                 elif kind == "computer_use":
                     self.sig_cu.emit(bool(val))
+                elif kind == "capture":
+                    self.sig_capture.emit(val)
+                elif kind == "timing":
+                    log.info("Live input timing %s", val)
                 elif kind == "cursor":
                     self.sig_cursor.emit(val[0], val[1])
                 elif kind == "cursor_clear":
@@ -434,21 +499,17 @@ def _run_desktop(model: str | None, *, background: bool = False) -> int:
 
         @pyqtSlot(object)
         def _show_approval(self, req: dict) -> None:
-            box = QMessageBox()
-            box.setWindowTitle("Allow OpenDive action")
-            box.setText(f"{req['reason']}\n\n{req['summary']}")
-            box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
-            box.setDefaultButton(QMessageBox.StandardButton.No)
-            req["ok"] = box.exec() == QMessageBox.StandardButton.Yes
+            req["ok"] = _approval_box(req["reason"], req["summary"], self._abort)
             req["event"].set()
 
+        def _on_capture(self, title: str) -> None:
+            self._pill.set_text(f"Live capture - Esc to stop - {title}" if title else "", self._orb)
+
         def _clear_status(self) -> None:
-            self._pill.set_text("")
             self._orb.set_status_text("")
 
         def _show_status(self, text: str, *, auto_hide_ms: int = 0) -> None:
             self._hide_timer.stop()
-            self._pill.set_text("")
             self._orb.set_status_text(text)
             self._window.set_state(self._orb.state, text)
             if auto_hide_ms > 0 and text:
@@ -529,6 +590,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="OpenDive — voice-first Skydive-speed Windows computer use")
     parser.add_argument("goal", nargs="*", help="Run a one-shot task in CLI mode")
     parser.add_argument("--model", default=None, help=f"Override model (default: {DEFAULT_MODEL})")
+    parser.add_argument("--live-window", metavar="TITLE",
+                        help="Opt into OpenAI Realtime for one exact Windows test window title (API key required)")
     parser.add_argument("--login", action="store_true", help="Sign in with ChatGPT subscription OAuth")
     parser.add_argument("--logout", action="store_true", help="Sign out and clear stored token")
     parser.add_argument("--background", action="store_true", help="Start minimized to the floating orb and tray")
@@ -544,8 +607,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Signed in as {auth.account_email() or 'ChatGPT'}.")
         return 0
     if args.goal:
-        return _run_cli(" ".join(args.goal), model=args.model)
-    return _run_desktop(model=args.model, background=args.background)
+        return _run_cli(" ".join(args.goal), model=args.model, live_window=args.live_window)
+    return _run_desktop(model=args.model, background=args.background, live_window=args.live_window)
 
 
 if __name__ == "__main__":

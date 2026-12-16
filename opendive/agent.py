@@ -88,10 +88,12 @@ class SkydiveAgent:
     def __init__(
         self, *, client: CodexClient | None = None, capture: ScreenCapture | None = None,
         driver: Any = win32_input, confirm: ConfirmFn | None = None, max_steps: int = 25, timeout_s: float = 180.0,
+        live_window: str | None = None,
     ) -> None:
         self.client = client or CodexClient()
         self.capture = capture or ScreenCapture()
         self.driver, self.confirm = driver, confirm
+        self.live_window = live_window
         self.max_steps, self.timeout_s = max(1, int(max_steps)), max(5.0, float(timeout_s))
         self._histories: dict[int, deque[dict[str, Any]]] = {}
 
@@ -135,6 +137,11 @@ class SkydiveAgent:
                 self.driver.launch(url)
                 total_actions = 1
                 return finish("done", f"Opening {name}.")
+
+            if self.live_window is not None:
+                from .live import LiveRun
+
+                return LiveRun(self, goal, abort, emit).run()
 
             for step in range(self.max_steps):
                 check_cancel()

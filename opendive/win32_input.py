@@ -222,6 +222,14 @@ def click(x: int, y: int, *, button: str = "left", clicks: int = 1) -> tuple[int
     return (x, y)
 
 
+def live_click(x: int, y: int) -> tuple[int, int]:
+    """Move and click in one SendInput call after the final window check."""
+    nx, ny = _abs_coords(x, y)
+    _send(_mouse_event(_MOUSEEVENTF_MOVE | _MOUSEEVENTF_ABSOLUTE | _MOUSEEVENTF_VIRTUALDESK, nx, ny),
+          _mouse_event(_MOUSEEVENTF_LEFTDOWN), _mouse_event(_MOUSEEVENTF_LEFTUP))
+    return x, y
+
+
 def drag(x1: int, y1: int, x2: int, y2: int, *, should_abort=None) -> tuple[int, int]:
     move(x1, y1)
     _send(_mouse_event(_MOUSEEVENTF_LEFTDOWN))
