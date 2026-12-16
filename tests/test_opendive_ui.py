@@ -125,6 +125,16 @@ class OpenDiveUiTests(unittest.TestCase):
 
             dlg._on_use_chatgpt()
             self.assertEqual(used_cg, [True])
+
+            dlg._on_chatgpt_login()
+            self.assertFalse(dlg._cg_login_btn.isEnabled())
+            dlg.on_login_result(False, "Sign-in failed: port busy")
+            self.assertTrue(dlg._cg_login_btn.isEnabled())
+            self.assertIn("port busy", dlg._cg_status.text())
+
+            dlg.on_login_result(True, "Signed in as dev@example.com — ChatGPT is active.", "dev@example.com")
+            self.assertTrue(dlg._cg_login_btn.isEnabled())
+            self.assertIn("✓", dlg._cg_status.text())
         finally:
             dlg.deleteLater()
 

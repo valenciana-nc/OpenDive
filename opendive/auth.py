@@ -2,18 +2,22 @@
 from __future__ import annotations
 
 import base64
+import ctypes
 import hashlib
 import html
 import json
 import logging
 import math
+import os
 import secrets
+import sys
 import threading
 import time
 import urllib.parse
 import webbrowser
+from ctypes import wintypes
 from dataclasses import asdict, dataclass
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import keyring
@@ -33,8 +37,39 @@ REFRESH_LEEWAY_SEC = 300
 KEYRING_SERVICE = "Helper"
 KEYRING_USER = "openai-codex"
 CODEX_AUTH_PATH = Path.home() / ".codex" / "auth.json"
+TOKEN_STORE_PATH = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / ".opendive")) / "OpenDive" / "auth.dpapi"
 
 _lock = threading.Lock()
+
+
+class _DATA_BLOB(ctypes.Structure):
+    _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+
+def _dpapi_protect(data: bytes) -> bytes:
+    buf = ctypes.create_string_buffer(data, len(data))
+    in_blob, out_blob = _DATA_BLOB(len(data), buf), _DATA_BLOB()
+    if not ctypes.windll.crypt32.CryptProtectData(
+        ctypes.byref(in_blob), None, None, None, None, 0x01, ctypes.byref(out_blob)
+    ):
+        raise OSError("Windows DPAPI encryption failed.")
+    try:
+        return ctypes.string_at(out_blob.pbData, out_blob.cbData)
+    finally:
+        ctypes.windll.kernel32.LocalFree(out_blob.pbData)
+
+
+def _dpapi_unprotect(data: bytes) -> bytes:
+    buf = ctypes.create_string_buffer(data, len(data))
+    in_blob, out_blob = _DATA_BLOB(len(data), buf), _DATA_BLOB()
+    if not ctypes.windll.crypt32.CryptUnprotectData(
+        ctypes.byref(in_blob), None, None, None, None, 0x01, ctypes.byref(out_blob)
+    ):
+        raise OSError("Windows DPAPI decryption failed.")
+    try:
+        return ctypes.string_at(out_blob.pbData, out_blob.cbData)
+    finally:
+        ctypes.windll.kernel32.LocalFree(out_blob.pbData)
 
 
 class AuthError(RuntimeError):
@@ -73,10 +108,26 @@ def _account_id(id_token: str) -> str | None:
 
 
 def save_tokens(tokens: TokenSet) -> None:
-    keyring.set_password(KEYRING_SERVICE, KEYRING_USER, json.dumps(asdict(tokens)))
+    raw = json.dumps(asdict(tokens)).encode("utf-8")
+    if sys.platform == "win32":
+        # Windows Credential Manager enforces a 2,560-byte blob cap, whereas OpenAI
+        # JWT bundles are ~3.8 KB. Store encrypted with the current user's DPAPI key.
+        encrypted = _dpapi_protect(raw)
+        TOKEN_STORE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        tmp = TOKEN_STORE_PATH.with_suffix(".tmp")
+        tmp.write_bytes(encrypted)
+        os.replace(tmp, TOKEN_STORE_PATH)
+        return
+    keyring.set_password(KEYRING_SERVICE, KEYRING_USER, raw.decode("utf-8"))
 
 
 def load_tokens() -> TokenSet | None:
+    if sys.platform == "win32" and TOKEN_STORE_PATH.exists():
+        try:
+            data = json.loads(_dpapi_unprotect(TOKEN_STORE_PATH.read_bytes()).decode("utf-8"))
+            return TokenSet(**data)
+        except Exception as exc:
+            log.debug("DPAPI token unreadable: %s", exc)
     try:
         raw = keyring.get_password(KEYRING_SERVICE, KEYRING_USER)
         if raw:
@@ -106,6 +157,10 @@ def _load_codex_cli_tokens(path: Path) -> TokenSet | None:
 
 
 def sign_out() -> None:
+    try:
+        TOKEN_STORE_PATH.unlink(missing_ok=True)
+    except OSError:
+        pass
     try:
         keyring.delete_password(KEYRING_SERVICE, KEYRING_USER)
     except Exception:
@@ -207,7 +262,7 @@ def login(timeout: float = 180.0) -> TokenSet:
             pass
 
     try:
-        server = HTTPServer((REDIRECT_HOST, REDIRECT_PORT), _Handler)
+        server = ThreadingHTTPServer((REDIRECT_HOST, REDIRECT_PORT), _Handler)
     except OSError as exc:
         raise AuthError(f"Port {REDIRECT_PORT} is busy; close any other sign-in window and retry.") from exc
 

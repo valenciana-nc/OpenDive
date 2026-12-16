@@ -70,6 +70,22 @@ class AuthTests(unittest.TestCase):
                 auth.get_credentials()
             logout.assert_called_once()
 
+    def test_large_token_bundle_roundtrips_with_dpapi_on_windows(self) -> None:
+        if sys.platform != "win32":
+            return
+        big = auth.TokenSet("a" * 2000, "r" * 1000, "i" * 2000, time.time() + 3600, "acct_big")
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp) / "auth.dpapi"
+            with patch.object(auth, "TOKEN_STORE_PATH", store):
+                auth.save_tokens(big)
+                self.assertTrue(store.exists())
+                # Ensure plaintext tokens are encrypted on disk
+                self.assertNotIn(b"acct_big", store.read_bytes())
+                loaded = auth.load_tokens()
+                self.assertEqual(loaded, big)
+                auth.sign_out()
+                self.assertFalse(store.exists())
+
 
 class CaptureTests(unittest.TestCase):
     def test_frame_to_screen_respects_origin_and_scale(self) -> None:

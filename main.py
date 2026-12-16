@@ -77,6 +77,7 @@ def _run_desktop(model: str | None, *, background: bool = False) -> int:
         sig_escape = pyqtSignal()
         sig_speech_done = pyqtSignal()
         sig_account = pyqtSignal()
+        sig_login_result = pyqtSignal(bool, str)
 
         def __init__(self) -> None:
             super().__init__()
@@ -117,6 +118,7 @@ def _run_desktop(model: str | None, *, background: bool = False) -> int:
             self.sig_escape.connect(self._cancel)
             self.sig_speech_done.connect(lambda: self._set_state(FloatingOrb.IDLE) if not self._busy else None)
             self.sig_account.connect(self._refresh_account)
+            self.sig_login_result.connect(self._on_login_result)
 
             self._window.goal_submitted.connect(self._start_goal)
             self._window.stop_requested.connect(self._cancel)
@@ -392,12 +394,22 @@ def _run_desktop(model: str | None, *, background: bool = False) -> int:
             def _do():
                 try:
                     auth.login()
-                    self.sig_account.emit()
-                    self.sig_status.emit(f"Signed in as {auth.account_email() or 'ChatGPT'}.")
+                    save_env({"OPENDIVE_USE_API_KEY": "0"})
+                    email = auth.account_email() or "ChatGPT"
+                    self.sig_login_result.emit(True, f"Signed in as {email} — ChatGPT is active.")
                 except Exception as exc:
-                    self.sig_status.emit(f"Sign-in failed: {exc}")
+                    log.exception("ChatGPT sign-in failed")
+                    self.sig_login_result.emit(False, f"Sign-in failed: {exc}")
 
-            threading.Thread(target=_do, daemon=True).start()
+            threading.Thread(target=_do, name="opendive-login", daemon=True).start()
+
+        def _on_login_result(self, ok: bool, message: str) -> None:
+            self._refresh_account()
+            self._show_status(message)
+            if ok:
+                self._show_window()
+            if self._provider_dialog is not None:
+                self._provider_dialog.on_login_result(ok, message, self._account_email())
 
         def _sign_out(self) -> None:
             auth.sign_out()

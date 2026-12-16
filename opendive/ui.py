@@ -582,15 +582,29 @@ class ProviderDialog(QDialog):
 
     def set_chatgpt_account(self, email: str | None) -> None:
         signed_in = bool(email)
-        self._cg_status.setText(f"Signed in as {email}" if signed_in else "Not signed in yet.")
+        self._cg_status.setStyleSheet("color: #6ee7b7; font-size: 9pt;" if signed_in else "color: #9898a8; font-size: 9pt;")
+        self._cg_status.setText(f"✓ Signed in as {email}" if signed_in else "Not signed in yet.")
         self._cg_login_btn.setText("Re-authenticate" if signed_in else "Sign in with ChatGPT")
         self._cg_login_btn.setEnabled(True)
         self._cg_use_btn.setVisible(signed_in)
         self._cg_logout_btn.setVisible(signed_in)
 
+    def on_login_result(self, ok: bool, message: str, email: str | None = None) -> None:
+        self._cg_login_btn.setEnabled(True)
+        if ok:
+            self.set_chatgpt_account(email)
+            self._cg_status.setStyleSheet("color: #6ee7b7; font-size: 9pt; font-weight: 600;")
+            self._cg_status.setText(f"✓ {message}")
+            self.raise_()
+            self.activateWindow()
+        else:
+            self._cg_status.setStyleSheet("color: #f87171; font-size: 9pt;")
+            self._cg_status.setText(message)
+
     def _on_chatgpt_login(self) -> None:
         self._cg_login_btn.setEnabled(False)
-        self._cg_status.setText("Opening browser for ChatGPT sign-in…")
+        self._cg_status.setStyleSheet("color: #c4a1ff; font-size: 9pt;")
+        self._cg_status.setText("Waiting for ChatGPT sign-in in your browser…")
         self.chatgpt_login_requested.emit()
 
     def _on_use_chatgpt(self) -> None:
