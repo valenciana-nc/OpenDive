@@ -6,6 +6,7 @@ import json
 import time
 import uuid
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
 import requests
 
@@ -13,7 +14,24 @@ from . import DEFAULT_EFFORT, DEFAULT_MODEL, auth, env, env_bool
 
 CODEX_URL = "https://chatgpt.com/backend-api/codex/responses"
 API_URL = "https://api.openai.com/v1/responses"
+OPENAI_BASE = "https://api.openai.com/v1"
 RETRYABLE = frozenset({429, 500, 502, 503, 504})
+
+
+def validate_base_url(value: str) -> str | None:
+    raw = (value or "").strip().rstrip("/")
+    if not raw:
+        return None
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return "Base URL is malformed."
+    if parsed.username or parsed.password:
+        return "Base URL must not include embedded credentials."
+    scheme, host = parsed.scheme.lower(), (parsed.hostname or "").lower()
+    if (scheme == "https" and parsed.netloc) or (scheme == "http" and host in {"localhost", "127.0.0.1", "::1"} and parsed.netloc):
+        return None
+    return "Base URL must use HTTPS (or HTTP on localhost)."
 
 SYSTEM_PROMPT = (
     "You are OpenDive, a blazing-fast Windows voice & computer-use assistant. "
@@ -69,7 +87,7 @@ class CancelledError(RuntimeError):
 
 
 class CodexClient:
-    """Keep-alive SSE Responses client using ChatGPT OAuth (or optional OPENAI_API_KEY)."""
+    """Keep-alive SSE Responses client using ChatGPT OAuth or an OpenAI / OpenAI-compatible API key."""
 
     def __init__(
         self,
@@ -79,16 +97,34 @@ class CodexClient:
         fast: bool | None = None,
         session: requests.Session | None = None,
     ) -> None:
-        self.model = model or env("OPENDIVE_MODEL", DEFAULT_MODEL)
-        self.effort = effort or env("OPENDIVE_EFFORT", DEFAULT_EFFORT)
-        self.fast = env_bool("OPENDIVE_FAST", True) if fast is None else fast
-        self._api_key = env("OPENAI_API_KEY")
-        self._use_api_key = env_bool("OPENDIVE_USE_API_KEY", False) and bool(self._api_key)
+        self._explicit_model = model
+        self._explicit_effort = effort
+        self._explicit_fast = fast
         self._session = session or requests.Session()
+        self.reload()
+
+    def reload(self) -> None:
+        self.model = self._explicit_model or env("OPENDIVE_MODEL", DEFAULT_MODEL)
+        self.effort = self._explicit_effort or env("OPENDIVE_EFFORT", DEFAULT_EFFORT)
+        self.fast = env_bool("OPENDIVE_FAST", True) if self._explicit_fast is None else self._explicit_fast
+        self._api_key = env("OPENAI_API_KEY")
+        self._base_url = env("OPENDIVE_API_BASE_URL").rstrip("/")
+        self._use_api_key = env_bool("OPENDIVE_USE_API_KEY", False) and bool(self._api_key)
+
+    @property
+    def provider_summary(self) -> str:
+        if self._use_api_key:
+            host = urlsplit(self._base_url).hostname if self._base_url else "OpenAI"
+            return f"{self.model} · API ({host or 'OpenAI'})"
+        return f"{self.model} · ChatGPT"
+
+    def _is_custom_compat(self) -> bool:
+        return self._use_api_key and bool(self._base_url) and self._base_url.rstrip("/") != OPENAI_BASE
 
     def _endpoint_and_headers(self, *, force_refresh: bool = False) -> tuple[str, dict[str, str]]:
         if self._use_api_key:
-            return API_URL, {"Authorization": f"Bearer {self._api_key}", "Content-Type": "application/json"}
+            url = f"{self._base_url}/chat/completions" if self._is_custom_compat() else API_URL
+            return url, {"Authorization": f"Bearer {self._api_key}", "Content-Type": "application/json"}
         token, account_id = auth.get_credentials(force_refresh=force_refresh)
         headers = {
             "Authorization": f"Bearer {token}", "Content-Type": "application/json",
@@ -104,14 +140,24 @@ class CodexClient:
     ) -> dict[str, Any]:
         abort = should_abort or (lambda: False)
         prompt = f"Goal: {goal}" + (f"\nActive window: {window_title}" if window_title else "") + (f"\nLast step: {note}" if note else "")
+        data_url = f"data:image/jpeg;base64,{base64.b64encode(jpeg).decode('ascii')}"
+        if self._is_custom_compat():
+            msgs: list[dict[str, Any]] = [
+                {"role": "system", "content": SYSTEM_PROMPT + "\nReturn JSON matching:\n" + json.dumps(STEP_SCHEMA)},
+            ]
+            for h in list(history or ())[-8:]:
+                txt = " ".join(c.get("text", "") for c in (h.get("content") or ()) if isinstance(c, dict))
+                if txt:
+                    msgs.append({"role": h.get("role", "user"), "content": txt})
+            msgs.append({"role": "user", "content": [{"type": "text", "text": prompt}, {"type": "image_url", "image_url": {"url": data_url}}]})
+            body: dict[str, Any] = {"model": self.model, "messages": msgs}
+            return _parse_step(self._stream_request(body, abort))
+
         items = list(history or ())[-8:] + [{
             "role": "user",
-            "content": [
-                {"type": "input_text", "text": prompt},
-                {"type": "input_image", "image_url": f"data:image/jpeg;base64,{base64.b64encode(jpeg).decode('ascii')}"},
-            ],
+            "content": [{"type": "input_text", "text": prompt}, {"type": "input_image", "image_url": data_url}],
         }]
-        body: dict[str, Any] = {
+        body = {
             "model": self.model, "store": False, "stream": True, "instructions": SYSTEM_PROMPT, "input": items,
             "reasoning": {"effort": self.effort},
             "text": {"format": {"type": "json_schema", "name": "opendive_step", "strict": True, "schema": STEP_SCHEMA}},
@@ -165,6 +211,11 @@ class CodexClient:
 
 
 def _extract_output(payload: dict[str, Any]) -> str:
+    choices = payload.get("choices")
+    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+        content = (choices[0].get("message") or {}).get("content")
+        if isinstance(content, str):
+            return content.strip()
     return " ".join(
         c["text"]
         for item in (payload.get("output") or ()) if isinstance(item, dict) and item.get("type") == "message"

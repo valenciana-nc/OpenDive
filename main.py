@@ -8,7 +8,7 @@ import sys
 import threading
 from dataclasses import asdict
 
-from opendive import DEFAULT_MODEL, ROOT, auth, env, env_bool
+from opendive import DEFAULT_MODEL, ROOT, auth, env, env_bool, save_env
 from opendive.agent import SkydiveAgent
 from opendive.capture import ScreenCapture
 from opendive.client import CodexClient
@@ -55,7 +55,7 @@ def _run_desktop(model: str | None, *, background: bool = False) -> int:
     from PyQt6.QtCore import QObject, QTimer, pyqtSignal, pyqtSlot
     from PyQt6.QtGui import QIcon
     from PyQt6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
-    from opendive.ui import ComputerUseOverlay, FloatingOrb, GhostCursor, OpenDiveWindow, StatusPill
+    from opendive.ui import ComputerUseOverlay, FloatingOrb, GhostCursor, OpenDiveWindow, ProviderDialog, StatusPill
 
     app = QApplication(sys.argv)
     app.setApplicationName("OpenDive")
@@ -83,6 +83,7 @@ def _run_desktop(model: str | None, *, background: bool = False) -> int:
             self._abort = threading.Event()
             self._busy = False
             self._restore_window = False
+            self._provider_dialog: ProviderDialog | None = None
             self._speaker = Speaker()
             self._speak_replies = env_bool("OPENDIVE_SPEAK_REPLIES", True)
             self._client = CodexClient(model=model)
@@ -123,8 +124,7 @@ def _run_desktop(model: str | None, *, background: bool = False) -> int:
             self._window.voice_hold_started.connect(self._start_ptt)
             self._window.voice_hold_finished.connect(self._stop_ptt)
             self._window.muted_toggled.connect(self._orb.set_muted)
-            self._window.login_requested.connect(self._start_login)
-            self._window.logout_requested.connect(self._sign_out)
+            self._window.provider_requested.connect(self._open_provider_dialog)
 
             self._orb.open_app_requested.connect(self._show_window)
             self._orb.chat_submitted.connect(self._start_goal)
@@ -149,14 +149,48 @@ def _run_desktop(model: str | None, *, background: bool = False) -> int:
             self._setup_hotkeys()
             if env_bool("OPENDIVE_VOICE_LISTEN", True) and self._voice.available():
                 self._set_hands_free(True)
-            if not auth.is_signed_in():
-                self._show_status("Sign in with ChatGPT to get started.")
+            if not auth.is_signed_in() and not self._client._use_api_key:
+                self._show_status("Click Add provider to connect ChatGPT or an API key.")
 
         def _account_email(self) -> str | None:
             return (auth.account_email() or "ChatGPT") if auth.is_signed_in() else None
 
         def _refresh_account(self) -> None:
-            self._window.set_account(self._account_email())
+            self._client.reload()
+            email = self._account_email()
+            tip = (f"Active: {self._client.provider_summary}"
+                   + (f" ({email})" if email and not self._client._use_api_key else ""))
+            self._window.set_provider_summary(self._client.provider_summary, tip)
+            if self._provider_dialog is not None:
+                self._provider_dialog.set_chatgpt_account(email)
+
+        def _open_provider_dialog(self) -> None:
+            dlg = ProviderDialog(email=self._account_email(), model=self._client.model, parent=self._window)
+            self._provider_dialog = dlg
+            dlg.chatgpt_login_requested.connect(self._start_login)
+            dlg.chatgpt_use_requested.connect(self._use_chatgpt_provider)
+            dlg.chatgpt_logout_requested.connect(self._sign_out)
+            dlg.api_key_saved.connect(self._save_api_provider)
+            try:
+                dlg.exec()
+            finally:
+                self._provider_dialog = None
+                dlg.deleteLater()
+
+        def _use_chatgpt_provider(self) -> None:
+            save_env({"OPENDIVE_USE_API_KEY": "0"})
+            self._refresh_account()
+            self._show_status(f"Switched to {self._client.provider_summary}.")
+
+        def _save_api_provider(self, api_key: str, base_url: str, model_id: str) -> None:
+            save_env({
+                "OPENAI_API_KEY": api_key,
+                "OPENDIVE_API_BASE_URL": base_url,
+                "OPENDIVE_MODEL": model_id,
+                "OPENDIVE_USE_API_KEY": "1",
+            })
+            self._refresh_account()
+            self._show_status(f"Saved API provider: {self._client.provider_summary}.")
 
         def _show_window(self) -> None:
             if self._window.isMinimized():

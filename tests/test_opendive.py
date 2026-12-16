@@ -215,6 +215,25 @@ class ClientTests(unittest.TestCase):
         with self.assertRaises(ClientError):
             _parse_step("not json")
 
+    def test_custom_api_key_endpoint_routes_to_chat_completions(self) -> None:
+        ok = MagicMock(status_code=200)
+        ok.__enter__.return_value = ok
+        step = json.dumps({"kind": "answer", "say": "From custom API.", "actions": []})
+        ok.iter_lines.return_value = iter([json.dumps({"choices": [{"message": {"content": step}}]})])
+        session = MagicMock()
+        session.post.return_value = ok
+        env_patch = {
+            "OPENAI_API_KEY": "sk-custom",
+            "OPENDIVE_API_BASE_URL": "https://api.example.com/v1",
+            "OPENDIVE_USE_API_KEY": "1",
+            "OPENDIVE_MODEL": "custom-model",
+        }
+        with patch.dict("os.environ", env_patch, clear=True):
+            client = CodexClient(session=session)
+            res = client.decide("hello", b"jpg")
+        self.assertEqual(res["say"], "From custom API.")
+        self.assertEqual(session.post.call_args.args[0], "https://api.example.com/v1/chat/completions")
+
 
 class _FakeDriver:
     def __init__(self) -> None:

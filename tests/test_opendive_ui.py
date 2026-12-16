@@ -10,7 +10,7 @@ from PyQt6.QtWidgets import QApplication
 
 import main as app_main
 from opendive.agent import RunReport
-from opendive.ui import ComputerUseOverlay, FloatingOrb, GhostCursor, OpenDiveWindow, StatusPill, paint_orb
+from opendive.ui import ComputerUseOverlay, FloatingOrb, GhostCursor, OpenDiveWindow, ProviderDialog, StatusPill, paint_orb
 
 
 class OpenDiveUiTests(unittest.TestCase):
@@ -74,10 +74,15 @@ class OpenDiveUiTests(unittest.TestCase):
     def test_desktop_window_messages_controls_and_close_to_orb(self) -> None:
         win = OpenDiveWindow(model_name="gpt-6.1-terra")
         goals = []
+        provider_clicks = []
         win.goal_submitted.connect(goals.append)
+        win.provider_requested.connect(lambda: provider_clicks.append(True))
         try:
-            win.set_account("dev@example.com")
-            self.assertIn("dev@example.com", win._acct_btn.text())
+            self.assertEqual(win._provider_btn.text(), "Add provider")
+            win._provider_btn.click()
+            self.assertEqual(provider_clicks, [True])
+            win.set_provider_summary("gpt-6.1-terra · ChatGPT")
+            self.assertIn("ChatGPT", win._subtitle.text())
             win.set_hands_free(True)
             self.assertTrue(win._hf_btn.isChecked())
             win._input.setText("Open Notepad")
@@ -95,6 +100,33 @@ class OpenDiveUiTests(unittest.TestCase):
             self.assertFalse(win.isVisible())
         finally:
             win.deleteLater()
+
+    def test_provider_dialog_validates_and_emits_api_key_or_chatgpt(self) -> None:
+        dlg = ProviderDialog(email="dev@example.com", model="gpt-6.1-terra")
+        saved = []
+        used_cg = []
+        dlg.api_key_saved.connect(lambda k, b, m: saved.append((k, b, m)))
+        dlg.chatgpt_use_requested.connect(lambda: used_cg.append(True))
+        try:
+            self.assertIn("dev@example.com", dlg._cg_status.text())
+            dlg._key_input.setText("")
+            dlg._on_save_api()
+            self.assertEqual(saved, [])
+
+            dlg._key_input.setText("sk-test-123")
+            dlg._base_input.setText("http://insecure.example/v1")
+            dlg._on_save_api()
+            self.assertEqual(saved, [])
+
+            dlg._base_input.setText("https://openrouter.ai/api/v1")
+            dlg._model_input.setText("openai/gpt-6.1-terra")
+            dlg._on_save_api()
+            self.assertEqual(saved, [("sk-test-123", "https://openrouter.ai/api/v1", "openai/gpt-6.1-terra")])
+
+            dlg._on_use_chatgpt()
+            self.assertEqual(used_cg, [True])
+        finally:
+            dlg.deleteLater()
 
     def test_cli_mode_executes_agent_and_returns_exit_code(self) -> None:
         report = RunReport(True, "done", "Opened Notepad.", steps=1, actions=1, elapsed_s=0.4)
