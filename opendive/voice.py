@@ -13,7 +13,7 @@ from typing import Callable
 import numpy as np
 import requests
 
-from . import ROOT, env
+from . import env, setup_voice
 
 log = logging.getLogger("opendive.voice")
 
@@ -25,7 +25,6 @@ try:
 except (ImportError, OSError):
     sd = None
 
-_LOCAL_ENGLISH = ROOT / "data" / "whisper" / "tiny.en"
 _whisper_model = None
 _vad_session = None
 _whisper_lock = threading.Lock()
@@ -49,7 +48,8 @@ def _load_local_whisper():
         from faster_whisper import WhisperModel
         model = env("OPENDIVE_WHISPER_MODEL")
         if not model:
-            model = str(_LOCAL_ENGLISH) if (_LOCAL_ENGLISH / "model.bin").is_file() else "base"
+            setup_voice.install()
+            model = str(setup_voice.LOCAL_ENGLISH)
         _whisper_model = WhisperModel(model, device="cpu", compute_type="int8", cpu_threads=4)
         return _whisper_model
 
@@ -66,7 +66,7 @@ def warm_up_voice() -> None:
         return
     except Exception as exc:
         log.warning("Using energy-based speech detection: %s", exc)
-    if not (_LOCAL_ENGLISH / "model.bin").is_file() or env("OPENDIVE_WHISPER_MODEL"):
+    if env("OPENDIVE_WHISPER_MODEL"):
         return
     try:
         _load_local_whisper()
@@ -160,7 +160,7 @@ def transcribe_wav(wav_bytes: bytes) -> str:
     text = _transcribe_windows_sapi(wav_bytes)
     if text:
         return text
-    raise RuntimeError("No speech recognized. Install faster-whisper or set OPENAI_API_KEY for higher accuracy.")
+    raise RuntimeError("No speech recognized. Try speaking again or rerun OpenDive.cmd to check local voice.")
 
 
 class _SpeechDetector:

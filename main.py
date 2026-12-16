@@ -164,7 +164,7 @@ def _run_desktop(model: str | None, *, background: bool = False) -> int:
             if env_bool("OPENDIVE_VOICE_LISTEN", False) and self._voice.available():
                 self._set_hands_free(True)
             if not auth.is_signed_in() and not self._client._use_api_key:
-                self._show_status("Click Add provider to connect ChatGPT or an API key.")
+                self._show_status("Add a provider for screen tasks", auto_hide_ms=3500)
 
         def _account_email(self) -> str | None:
             return (auth.account_email() or "ChatGPT") if auth.is_signed_in() else None

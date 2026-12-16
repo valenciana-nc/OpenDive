@@ -1,4 +1,4 @@
-"""Install the optional English speech model in this checkout, only on explicit request."""
+"""Fetch and verify the default English speech model for this checkout."""
 from __future__ import annotations
 
 import hashlib
@@ -7,7 +7,9 @@ from tempfile import NamedTemporaryFile
 
 import requests
 
-from .voice import _LOCAL_ENGLISH
+from . import ROOT
+
+LOCAL_ENGLISH = ROOT / "data" / "whisper" / "tiny.en"
 
 _BASE = "https://huggingface.co/Systran/faster-whisper-tiny.en/resolve/0d3d19a32d3338f10357c0889762bd8d64bbdeba"
 _FILES = {
@@ -18,16 +20,18 @@ _FILES = {
 }
 
 
-def install() -> None:
-    _LOCAL_ENGLISH.mkdir(parents=True, exist_ok=True)
+def install() -> bool:
+    """Return True when any missing or damaged file was replaced."""
+    changed = False
+    LOCAL_ENGLISH.mkdir(parents=True, exist_ok=True)
     for name, expected in _FILES.items():
-        target = _LOCAL_ENGLISH / name
+        target = LOCAL_ENGLISH / name
         if target.exists():
             with target.open("rb") as file:
                 if hashlib.file_digest(file, "sha256").hexdigest() == expected:
                     continue
         print(f"Downloading {name}")
-        with NamedTemporaryFile(dir=_LOCAL_ENGLISH, delete=False) as tmp:
+        with NamedTemporaryFile(dir=LOCAL_ENGLISH, delete=False) as tmp:
             path = Path(tmp.name)
         try:
             digest = hashlib.sha256()
@@ -39,10 +43,12 @@ def install() -> None:
             if digest.hexdigest() != expected:
                 raise ValueError(f"Checksum mismatch for {name}")
             path.replace(target)
+            changed = True
         finally:
             path.unlink(missing_ok=True)
-    print("English voice model verified.")
+    return changed
 
 
 if __name__ == "__main__":
     install()
+    print("English voice model verified.")

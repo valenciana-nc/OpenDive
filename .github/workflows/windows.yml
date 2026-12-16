@@ -31,3 +31,27 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
         run: python -m pytest tests -q
+
+  portable:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up from the Windows launcher
+        run: .\OpenDive.cmd --setup-only
+      - name: Verify offline startup and desktop imports
+        env:
+          QT_QPA_PLATFORM: offscreen
+          HF_HUB_OFFLINE: "1"
+        run: |
+          @'
+          from unittest.mock import patch
+          from opendive import voice, ui
+          import main
+
+          with patch("socket.socket.connect", side_effect=AssertionError("Unexpected connection")):
+              voice.warm_up_voice()
+              assert voice._whisper_model and voice._vad_session
+              app = ui.QApplication([])
+              orb = ui.FloatingOrb()
+              assert not orb.grab().isNull()
+          '@ | .\data\python-3.12.10\tools\python.exe -E -s -
