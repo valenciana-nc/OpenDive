@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import io
 import logging
+import os
 import sys
 import threading
 import time
@@ -50,7 +51,8 @@ def _load_local_whisper():
         if not model:
             setup_voice.install()
             model = str(setup_voice.LOCAL_ENGLISH)
-        _whisper_model = WhisperModel(model, device="cpu", compute_type="int8", cpu_threads=4)
+        threads = max(4, min(12, (os.cpu_count() or 4) - 2))
+        _whisper_model = WhisperModel(model, device="cpu", compute_type="int8", cpu_threads=threads)
         return _whisper_model
 
 
@@ -66,8 +68,7 @@ def warm_up_voice() -> None:
         return
     except Exception as exc:
         log.warning("Using energy-based speech detection: %s", exc)
-    if env("OPENDIVE_WHISPER_MODEL"):
-        return
+    # Preload a configured model too, so the first command is not slowed by loading it.
     try:
         _load_local_whisper()
     except ImportError:
@@ -115,11 +116,14 @@ def transcribe_wav(wav_bytes: bytes) -> str:
         pcm = wav.readframes(wav.getnframes())
     audio = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
     if audio.size < SAMPLE_RATE // 10 or np.max(np.abs(audio)) < .003:
+        log.info("Transcription skipped: recording too short or too quiet (peak %.4f)",
+                 float(np.max(np.abs(audio))) if audio.size else 0.0)
         return ""
     try:
         model = _load_local_whisper()
         # Bias spellings only. A complete command as a prompt can be hallucinated on noise.
-        vocabulary = "YouTube, YT, Google, Gmail, Notepad, Chrome, Downloads." if not model.model.is_multilingual else None
+        vocabulary = ("YouTube, YT, ChatGPT, GitHub, Google, Gmail, Notepad, Chrome, Downloads."
+                      if not model.model.is_multilingual else None)
         started = time.perf_counter()
         if _vad_session is not None:
             # Push-to-talk can contain only a key click or background sound.
@@ -129,10 +133,12 @@ def transcribe_wav(wav_bytes: bytes) -> str:
                 if prob is None or prob > .40:
                     break
             else:
+                log.info("Transcription skipped: speech detector heard no speech")
                 return ""
         segments, _ = model.transcribe(
             audio, beam_size=1, temperature=0.0, without_timestamps=True,
             condition_on_previous_text=False, initial_prompt=vocabulary,
+            max_new_tokens=96,  # spoken commands are short; stops runaway repetition
         )
         text = "".join(seg.text for seg in segments if seg.no_speech_prob < .6 and seg.avg_logprob > -1.0)
         log.info("Offline transcription %.0f ms", (time.perf_counter() - started) * 1000)
@@ -275,6 +281,8 @@ class VoiceListener:
             self._ptt_buf.clear()
         self._sync_stream()
         pcm = b"".join(chunks)
+        peak = int(np.max(np.abs(np.frombuffer(pcm, dtype="<i2")))) if pcm else 0
+        log.info("Push-to-talk: %.1f s recorded, peak level %d/32767", len(pcm) / 2 / SAMPLE_RATE, peak)
         return pcm16_to_wav(pcm) if len(pcm) >= self.min_frames * BLOCK_SAMPLES * 2 else None
 
     def cancel_ptt(self) -> None:
@@ -359,6 +367,10 @@ class VoiceListener:
                 # Count only voiced frames, not pre-roll or trailing silence.
                 if self._voiced >= self.min_frames:
                     emit_wav = pcm16_to_wav(b"".join(self._vad_buf))
+                    log.info("Hands-free: heard %.1f s of speech", len(self._vad_buf) * BLOCK_SAMPLES / SAMPLE_RATE)
+                else:
+                    log.info("Hands-free: ignored a %d ms sound (too short for speech)",
+                             self._voiced * BLOCK_SAMPLES * 1000 // SAMPLE_RATE)
                 self._reset_detection()
         if started_speech:
             self._on_speech_start()

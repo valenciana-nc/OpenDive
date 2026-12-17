@@ -87,6 +87,22 @@ class OpenDiveUiTests(unittest.TestCase):
             orb.close()
             orb.deleteLater()
 
+    def test_orb_menu_offers_quit(self) -> None:
+        orb = FloatingOrb()
+        quits = []
+        orb.quit_requested.connect(lambda: quits.append(True))
+        try:
+            menu = orb.build_menu()
+            actions = {a.text(): a for a in menu.actions() if a.text()}
+            self.assertIn("Quit OpenDive", actions)
+            self.assertIn("Hide orb", actions)
+            actions["Quit OpenDive"].trigger()
+            self.assertEqual(quits, [True])
+            menu.deleteLater()
+        finally:
+            orb.close()
+            orb.deleteLater()
+
     def test_lava_moves_and_loops(self) -> None:
         def render(t):
             img = QImage(96, 96, QImage.Format.Format_ARGB32_Premultiplied)
@@ -234,7 +250,7 @@ class OpenDiveUiTests(unittest.TestCase):
             self.assertEqual(theme_events, [True])
             win.set_dark_mode(True)
             self.assertEqual(win._theme_btn.text(), "Light mode")
-            self.assertIn("#141417", win.styleSheet())
+            self.assertIn("#181818", win.styleSheet())
             win.set_dark_mode(False)
             self.assertEqual(win._theme_btn.text(), "Dark mode")
 

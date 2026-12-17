@@ -333,6 +333,10 @@ class AgentTests(unittest.TestCase):
         for phrase in ("Do not open YouTube", "Open YT and search for music", "open youtube.com.evil",
                        "Open YouTube; delete", "Why did you open YouTube?", "launch cmd.exe", "open my white tea"):
             self.assertIsNone(quick_launch(phrase))
+        # Dictation often splits brand names into words.
+        self.assertEqual(quick_launch("Open chat GPT.")[0], "ChatGPT")
+        self.assertEqual(quick_launch("Open git hub")[0], "GitHub")
+        self.assertEqual(quick_launch("Open G mail.")[0], "Gmail")
         driver = _FakeDriver()
         agent = SkydiveAgent(client=MagicMock(), capture=MagicMock(), driver=driver)
         self.assertEqual(agent.run("Open YouTube", should_abort=lambda: True).status, "cancelled")

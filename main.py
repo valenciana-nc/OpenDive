@@ -6,6 +6,7 @@ import json
 import logging
 import sys
 import threading
+import time
 from dataclasses import asdict
 
 from opendive import DEFAULT_MODEL, ROOT, auth, env, env_bool, save_env
@@ -169,6 +170,7 @@ def _run_desktop(model: str | None, *, background: bool = False, live_window: st
             )
             self._transcribing = False
             self._voice_serial = 0
+            self._voice_t0 = self._goal_t0 = time.perf_counter()
             self._voice = VoiceListener(self.sig_voice_audio.emit, on_speech_start=self.sig_voice_start.emit)
             threading.Thread(target=warm_up_voice, name="opendive-warmup", daemon=True).start()
 
@@ -422,6 +424,7 @@ def _run_desktop(model: str | None, *, background: bool = False, live_window: st
             self._set_state(FloatingOrb.THINKING)
             self._show_status("Transcribing…")
             serial = self._voice_serial
+            self._voice_t0 = time.perf_counter()
 
             def decode():
                 try:
@@ -437,8 +440,11 @@ def _run_desktop(model: str | None, *, background: bool = False, live_window: st
             if serial != self._voice_serial or not self._transcribing:
                 return
             self._transcribing = False
+            voice_t0 = self._voice_t0
+            log.info("Voice: transcribed in %.0f ms -> %r", (time.perf_counter() - voice_t0) * 1000, text)
             if text:
                 self._start_goal(text)
+                self._goal_t0 = voice_t0
             else:
                 self._voice.set_paused(False)
                 self._set_state(FloatingOrb.IDLE)
@@ -461,6 +467,7 @@ def _run_desktop(model: str | None, *, background: bool = False, live_window: st
             if self._transcribing or self._orb.state == FloatingOrb.LISTENING:
                 self._discard_voice()
             self._busy = True
+            self._goal_t0 = time.perf_counter()
             self._abort.clear()
             self._speaker.stop()
             self._voice.set_paused(True)
@@ -516,6 +523,8 @@ def _run_desktop(model: str | None, *, background: bool = False, live_window: st
                 self._hide_timer.start(auto_hide_ms)
 
         def _on_reply(self, text: str, ok: bool) -> None:
+            log.info("Request finished in %.0f ms (from end of speech for voice)",
+                     (time.perf_counter() - self._goal_t0) * 1000)
             self._busy = False
             self._on_computer_use(False)
             self._cursor.clear()
@@ -597,7 +606,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--background", action="store_true", help="Start minimized to the floating orb and tray")
     args = parser.parse_args(argv)
 
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    handlers: list[logging.Handler] = [logging.StreamHandler()]
+    try:
+        log_dir = ROOT / "logs"
+        log_dir.mkdir(exist_ok=True)
+        handlers.append(logging.FileHandler(log_dir / "opendive.log", encoding="utf-8"))
+    except OSError:
+        pass
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+                        handlers=handlers)
     if args.logout:
         auth.sign_out()
         print("Signed out.")
