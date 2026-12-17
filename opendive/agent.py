@@ -55,7 +55,11 @@ def quick_launch(goal: str) -> tuple[str, str] | None:
     name = match["site"]
     if name in {"yt", "y t", "y.t", "y. t", "you tube", "youtube.com", "www.youtube.com"}:
         name = "youtube"
-    return _SITES.get(name)
+    # Speech recognition splits brand names ("chat gpt", "git hub", "g mail").
+    return _SITES.get(name) or _SITES_COMPACT.get(name.replace(" ", ""))
+
+
+_SITES_COMPACT = {key.replace(" ", ""): value for key, value in _SITES.items()}
 
 
 def _action_caption(action: dict) -> str:

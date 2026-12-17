@@ -1,4 +1,9 @@
-"""OpenDive desktop palette, line icons and shared control styling."""
+"""OpenDive desktop palette, line icons and shared control styling.
+
+Neutral surfaces, type scale and component shapes (pill buttons, raised icon
+buttons, cards, the floating composer) take inspiration from OpenAgent's
+components; the purple accent and branding are OpenDive's own.
+"""
 
 from functools import lru_cache
 
@@ -6,6 +11,24 @@ from PyQt6.QtCore import QRectF, QSize, Qt
 from PyQt6.QtGui import QIcon, QPainter, QPixmap
 from PyQt6.QtSvg import QSvgRenderer
 from PyQt6.QtWidgets import QPushButton
+
+# Light and dark tokens.
+TOKENS = {
+    False: {
+        "surface": "#ffffff", "ink": "#232329", "muted": "#76747e", "line": "#ecebf0",
+        "hover": "rgba(0,0,0,0.04)", "selected": "rgba(0,0,0,0.07)", "sidebar": "#f0f1f4",
+        "composer": "#ffffff", "tray": "#f1f0f3", "raised": "#ffffff", "accent": "#7536c4",
+        "accent_soft": "rgba(117,54,196,0.08)", "danger": "#bb3b52", "primary": "#7536c4",
+        "primary_ink": "#ffffff", "control": "#ededed", "user_bubble": "#7536c4",
+    },
+    True: {
+        "surface": "#181818", "ink": "#ffffff", "muted": "#a1a1a1", "line": "#3a3a3a",
+        "hover": "rgba(255,255,255,0.045)", "selected": "rgba(255,255,255,0.09)", "sidebar": "#202020",
+        "composer": "#2c2c2c", "tray": "#282828", "raised": "#262626", "accent": "#a781fa",
+        "accent_soft": "rgba(167,129,250,0.1)", "danger": "#f3919f", "primary": "#7536c4",
+        "primary_ink": "#ffffff", "control": "#2e2e2e", "user_bubble": "#7536c4",
+    },
+}
 
 # All paths share a 24-unit grid and round line endings.
 _PATHS = {
@@ -31,6 +54,11 @@ _PATHS = {
     "box": "M12 2 3 7v10l9 5 9-5V7ZM3 7l9 5 9-5M12 12v10M7.5 4.5l9 5",
     "stop": "M7 7h10v10H7Z",
     "close": "M6 6l12 12M18 6 6 18",
+    "plus": "M12 5v14M5 12h14",
+    "pulse": "M3 12h4l3-7 4 14 3-7h4",
+    "sidepanel": "M5 4h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V6q0-2 2-2ZM15 4v16",
+    "model": "M12 3l7.8 4.5v9L12 21l-7.8-4.5v-9ZM12 8.5l3 1.75v3.5L12 15.5l-3-1.75v-3.5Z",
+    "keyboard": "M4 6h16q1 0 1 1v10q0 1-1 1H4q-1 0-1-1V7q0-1 1-1ZM7 10h.01M11 10h.01M15 10h.01M8 14h8",
 }
 
 
@@ -89,76 +117,80 @@ class IconButton(QPushButton):
 
 
 def theme_qss(dark: bool) -> str:
-    bg, ink, dim, line, tray, hover, selected, composer, accent, secondary = (
-        ("#141417", "#f4f3f8", "#b0afbc", "#34343c", "#25252c", "#2d2d36", "#383347", "#212126", "#c3a7ff", "#211a2c")
-        if dark
-        else (
-            "#ffffff",
-            "#22222b",
-            "#676775",
-            "#e6e5eb",
-            "#f2f2f6",
-            "#eaeaf1",
-            "#e4e2f3",
-            "#ffffff",
-            "#6044ac",
-            "#f7f7fa",
-        )
-    )
+    t = TOKENS[dark]
+    bg, ink, dim, line, tray = t["surface"], t["ink"], t["muted"], t["line"], t["tray"]
+    hover, selected, composer, accent, raised = t["hover"], t["selected"], t["composer"], t["accent"], t["raised"]
     return f"""
-    QMainWindow, QDialog, QWidget#Central, QWidget#Feed {{ background: {bg}; }}
+    QMainWindow, QDialog, QWidget#Central, QWidget#Feed, QWidget#Main {{ background: {bg}; }}
     QWidget {{ color: {ink}; font-family: "Segoe UI Variable Text", "Segoe UI"; font-size: 14px; }}
     QLabel {{ background: transparent; border: none; }}
-    QLabel#Key {{ font-size: 11px; color: {dim}; }}
+    QLabel#Key {{ font-size: 11px; color: {dim}; border: 1px solid {line}; border-radius: 5px; padding: 0 5px; }}
     QLabel#Model {{ font-size: 13px; font-weight: 500; }}
-    QLabel#Brand {{ font-size: 18px; font-weight: 650; letter-spacing: -0.4px; }}
-    QLabel#Heading {{ font-size: 22px; font-weight: 600; }}
-    QLabel#Section {{ font-size: 15px; font-weight: 600; }}
-    QLabel#MutedText, QLabel#SubText, QLabel#Recent {{ color: {dim}; font-size: 13px; }}
-    QLabel#Recent {{ font-weight: 600; font-size: 12px; padding-left: 10px; }}
-    QLabel#AccentText {{ color: {accent}; font-size: 13px; padding: 2px 6px; }}
-    QLabel#Greeting {{ font-family: "Georgia"; font-size: 34px; letter-spacing: -1px; }}
-    QFrame#Card {{ background: {secondary}; border: 1px solid {line}; border-radius: 16px; }}
-    QFrame#Composer {{ background: {composer}; border: 1px solid {line}; border-radius: 26px; }}
-    QFrame#Composer[focused="true"] {{ border-color: {"#6f5f92" if dark else "#c7bee1"}; }}
+    QLabel#Brand {{ font-family: "Segoe UI Variable Display", "Segoe UI"; font-size: 18px; font-weight: 600;
+        letter-spacing: -0.3px; }}
+    QLabel#Heading {{ font-family: "Segoe UI Variable Display", "Segoe UI"; font-size: 24px; font-weight: 600; }}
+    QLabel#Section, QLabel#GroupLabel {{ font-size: 13px; color: {dim}; font-weight: 500; }}
+    QLabel#Section {{ font-size: 15px; color: {ink}; font-weight: 600; }}
+    QLabel#MutedText, QLabel#SubText, QLabel#Recent, QLabel#RowSub {{ color: {dim}; font-size: 13px; }}
+    QLabel#RowTitle {{ font-size: 14px; }}
+    QLabel#Recent {{ font-weight: 500; font-size: 12px; padding-left: 10px; }}
+    QLabel#AccentText {{ color: {dim}; font-size: 13px; padding: 0; }}
+    QLabel#Greeting {{ font-family: "Segoe UI Variable Display", "Segoe UI"; font-size: 28px; font-weight: 400;
+        letter-spacing: -0.6px; }}
+    QLabel#MascotName {{ background: {raised}; border: 1px solid {line}; border-radius: 10px; padding: 1px 8px;
+        font-size: 12px; font-weight: 600; }}
+    QLabel#PanelName {{ font-family: "Segoe UI Variable Display", "Segoe UI"; font-size: 16px; font-weight: 600; }}
+    QFrame#Sidebar {{ background: {t["sidebar"]}; }}
+    QFrame#RightPanel {{ background: {bg}; border-left: 1px solid {line}; }}
+    QFrame#Card, QFrame#OverviewCard {{ background: {raised}; border: 1px solid {line}; border-radius: 12px; }}
+    QFrame#Composer {{ background: {composer}; border: 1px solid {line}; border-radius: 25px; }}
+    QFrame#Composer[focused="true"] {{ border-color: {"#555555" if dark else "#dcdae3"}; }}
     QFrame#Rule {{ background: {line}; max-height: 1px; min-height: 1px; }}
-    QTextEdit#UserBubble, QTextEdit#AssistantBubble {{ padding: 11px 16px; border-radius: 17px; font-size: 15px; }}
-    QTextEdit#UserBubble {{ background: #7536c4; color: white; border-bottom-right-radius: 5px; }}
-    QTextEdit#AssistantBubble {{ background: {tray}; border-bottom-left-radius: 5px; }}
-    QLineEdit {{ background: {bg}; border: 1px solid {line}; border-radius: 9px; padding: 8px 10px;
-        color: {ink}; selection-background-color: #7352b1; selection-color: white; }}
-    QLineEdit:focus {{ border-color: #9f8acb; }}
-    QLineEdit#PromptInput {{ background: transparent; border: none; font-size: 15px; padding: 0 4px; }}
-    QPushButton {{ background: {tray}; border: 1px solid {line}; border-radius: 10px; padding: 7px 13px; font-size: 13px; }}
-    QPushButton#Flat, QPushButton#Nav, QPushButton#Idea, QPushButton#Voice, QPushButton#Foot {{
-        background: transparent; border: none; padding: 0; border-radius: 9px; }}
-    QPushButton#Nav, QPushButton#Idea, QPushButton#Foot {{ text-align: left; font-size: 14px; padding-left: 10px; }}
-    QPushButton#Idea {{ padding-left: 12px; }}
-    QPushButton#Foot {{ color: #fff; font-weight: 500; }}
-    QPushButton#Foot[iconOnly="true"] {{ padding: 0; }}
-    QPushButton#Foot:hover {{ background: rgba(255,255,255,0.13); }}
-    QPushButton#Voice {{ color: {dim}; padding: 5px 10px; border-radius: 15px; }}
-    QPushButton:hover, QPushButton#Flat:hover, QPushButton#Idea:hover, QPushButton#Voice:hover,
-    QPushButton#Nav:hover {{ background: {hover}; }}
-    QPushButton:pressed, QPushButton#Nav:pressed {{ background: {selected}; }}
-    QPushButton:focus {{ border: 1px solid #987ec7; }}
-    QPushButton#Nav:focus, QPushButton#Flat:focus, QPushButton#Idea:focus, QPushButton#Voice:focus {{ background: {selected}; }}
+    QFrame#ChatRow {{ background: transparent; border-radius: 12px; }}
+    QFrame#ChatRow[selected="true"] {{ background: {selected}; }}
+    QFrame#ChatRow:hover {{ background: {hover}; }}
+    QFrame#ChatRow[selected="true"]:hover {{ background: {selected}; }}
+    QFrame#UserBubble, QFrame#AssistantBubble {{ border-radius: 18px; }}
+    QFrame#UserBubble {{ background: {t["user_bubble"]}; }}
+    QFrame#AssistantBubble {{ background: {tray}; }}
+    QTextEdit#BubbleText {{ background: transparent; border: none; padding: 0; font-size: 14px; }}
+    QFrame#UserBubble QTextEdit#BubbleText {{ color: #ffffff; selection-background-color: rgba(255,255,255,0.3); }}
+    QLineEdit {{ background: {raised}; border: 1px solid {line}; border-radius: 10px; padding: 7px 10px;
+        color: {ink}; selection-background-color: {accent}; selection-color: white; }}
+    QLineEdit:focus {{ border-color: {dim}; }}
+    QLineEdit#PromptInput {{ background: transparent; border: none; font-size: 14px; padding: 0 4px; }}
+    QPushButton {{ background: {t["control"]}; border: none; border-radius: 17px; padding: 8px 16px; font-size: 14px; }}
+    QPushButton#Flat, QPushButton#Nav, QPushButton#Voice, QPushButton#Foot, QPushButton#Chip {{
+        background: transparent; border: none; padding: 0; border-radius: 10px; }}
+    QPushButton#Flat[iconOnly="true"] {{ border-radius: 15px; }}
+    QPushButton#Raised {{ background: {raised}; border: 1px solid {line}; border-radius: 15px; padding: 0; }}
+    QPushButton#Raised:checked {{ background: {selected}; border-color: transparent; }}
+    QPushButton#Nav, QPushButton#Foot {{ text-align: left; font-size: 14px; padding-left: 10px; }}
+    QPushButton#Foot {{ color: {ink}; }}
+    QPushButton#Chip {{ color: {ink}; font-size: 13px; padding: 4px 8px; border-radius: 13px; }}
+    QPushButton#Voice {{ color: {dim}; font-size: 13px; padding: 5px 10px; border-radius: 15px; }}
+    QPushButton:hover, QPushButton#Flat:hover, QPushButton#Voice:hover, QPushButton#Chip:hover,
+    QPushButton#Nav:hover, QPushButton#Foot:hover, QPushButton#Raised:hover {{ background: {hover}; }}
+    QPushButton:pressed, QPushButton#Nav:pressed, QPushButton#Voice:pressed {{ background: {selected}; }}
+    QPushButton:focus {{ outline: none; }}
     QPushButton:disabled {{ color: {dim}; }}
-    QPushButton#PrimaryBtn {{ background: #7536d0; color: #fff; border: none; font-weight: 600; padding: 9px 16px; }}
+    QPushButton#PrimaryBtn {{ background: {t["primary"]}; color: {t["primary_ink"]}; font-weight: 500; }}
     QPushButton#PrimaryBtn:hover {{ background: #6228b5; }}
-    QPushButton#Send, QPushButton#Stop {{ background: #7536c4; border: none; border-radius: 18px; padding: 0; }}
-    QPushButton#Send:hover {{ background: #874bda; }}
-    QPushButton#Stop {{ background: #572098; }}
+    QPushButton#Idea {{ background: {raised}; border: 1px solid {line}; border-radius: 12px; text-align: left;
+        padding: 0 14px; font-size: 14px; }}
+    QPushButton#Idea:hover {{ background: {hover}; }}
+    QPushButton#Send {{ background: {selected}; border: none; border-radius: 17px; padding: 0; }}
+    QPushButton#Send:hover {{ background: {"rgba(255,255,255,0.16)" if dark else "rgba(0,0,0,0.12)"}; }}
+    QPushButton#Stop {{ background: {accent}; border: none; border-radius: 17px; padding: 0; }}
     QListWidget, QScrollArea, QScrollArea > QWidget > QWidget {{ border: none; background: transparent; }}
     QListWidget {{ outline: none; font-size: 13px; }}
-    QListWidget::item {{ height: 36px; padding-left: 9px; border-radius: 8px; }}
-    QListWidget::item:hover {{ background: {hover}; }}
-    QListWidget::item:selected {{ color: {ink}; background: {selected}; }}
+    QListWidget::item {{ border-radius: 12px; }}
+    QListWidget::item:hover, QListWidget::item:selected {{ background: transparent; }}
     QScrollBar:vertical {{ width: 6px; background: transparent; }}
-    QScrollBar::handle:vertical {{ background: {"#454552" if dark else "#d6d5df"}; border-radius: 3px; min-height: 28px; }}
+    QScrollBar::handle:vertical {{ background: {"#4a4a4a" if dark else "#d9d8de"}; border-radius: 3px; min-height: 28px; }}
     QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
     QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: transparent; }}
-    QMenu {{ background: {composer}; padding: 5px; border: 1px solid {line}; }}
+    QMenu {{ background: {raised}; padding: 5px; border: 1px solid {line}; border-radius: 10px; }}
     QMenu::item {{ padding: 6px 20px; border-radius: 6px; }}
     QMenu::item:selected {{ background: {selected}; }}
     QMenu::separator {{ height: 1px; background: {line}; margin: 4px; }}

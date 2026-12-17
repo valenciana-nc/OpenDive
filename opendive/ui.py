@@ -255,8 +255,8 @@ class FloatingOrb(QWidget):
                 self._hold_timer.start()
             event.accept()
         elif event.button() == Qt.MouseButton.RightButton:
-            if self._hit_zone(event.position()) is not None:
-                self._show_menu(event.globalPosition().toPoint())
+            # Anywhere on the orb or its bubble opens the menu (Quit is at the bottom).
+            self._show_menu(event.globalPosition().toPoint())
             event.accept()
 
     def mouseMoveEvent(self, event) -> None:  # type: ignore[override]
@@ -299,7 +299,7 @@ class FloatingOrb(QWidget):
             self._hold_active = True
             self.voice_hold_started.emit()
 
-    def _show_menu(self, pos: QPoint) -> None:
+    def build_menu(self) -> QMenu:
         menu = QMenu(self)
         menu.setStyleSheet(theme_qss(self.dark))
         menu.addAction("Open OpenDive", self.open_app_requested.emit)
@@ -322,9 +322,23 @@ class FloatingOrb(QWidget):
         else:
             menu.addAction("Sign in with ChatGPT", self.login_requested.emit)
         menu.addSeparator()
+        menu.addAction("Hide orb", self.hide)
         menu.addAction("Quit OpenDive", self.quit_requested.emit)
+        return menu
+
+    def _show_menu(self, pos: QPoint) -> None:
+        menu = self.build_menu()
+        # A tool window that never activated can lose the popup at once; take focus first.
+        self.raise_()
+        self.activateWindow()
         menu.exec(pos)
         menu.deleteLater()
+
+    def contextMenuEvent(self, event) -> None:  # type: ignore[override]
+        # Keyboard menu key / Shift+F10; mouse right-clicks are handled on press.
+        if event.reason() != event.Reason.Mouse:
+            self._show_menu(event.globalPos())
+        event.accept()
 
     def paintEvent(self, _event) -> None:  # type: ignore[override]
         t = self._clock.elapsed() / 1000.0 if self._timer.isActive() else 0.
