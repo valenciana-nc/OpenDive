@@ -4,7 +4,7 @@
 
 # OpenDive
 
-Talk to your Windows desktop or type a request. Hold the purple orb to speak, click it to type, or use the **OpenDive** button beneath it to toggle hands-free listening.
+Talk to your Windows desktop or type a request. OpenDive is just a floating orb: hold it to speak, click it to type, or use the **OpenDive** button beneath it to toggle hands-free listening. Right-click it for **Settings**.
 
 ## Install on Windows 10 or 11 (x64)
 
@@ -12,7 +12,7 @@ Talk to your Windows desktop or type a request. Hold the purple orb to speak, cl
 
 1. Run the installer. It installs OpenDive for your Windows account and offers a desktop shortcut. This build is unsigned, so Windows may show a publisher warning.
 2. Choose **Launch OpenDive** at the end of setup, or open **OpenDive** from the Start menu.
-3. Hold the orb, say **“Open my YouTube”**, and release. This shortcut needs no account or API key. For screen-aware tasks, choose **Add provider** to sign in with ChatGPT or use an OpenAI-compatible API.
+3. Hold the orb, say **“Open my YouTube”**, and release. This shortcut needs no account or API key. For screen-aware tasks, right-click the orb, choose **Settings…** and sign in with ChatGPT or add an OpenAI-compatible API key.
 
 The installer includes Python, the app dependencies and the English speech model. Local English transcription works offline from the first launch. Websites and remote model requests still need a connection.
 
@@ -36,12 +36,20 @@ To select a different speech model, set `OPENDIVE_WHISPER_MODEL` in `.env`. Name
 
 ## Controls
 
-- **Hold the orb** or the **Hold to talk** button to speak. Turn on **Hands-free** to listen continuously.
-- **New chat** (`Ctrl+N`) starts a separate conversation. **Search chats** (`Ctrl+K`) searches the current session. Chats and drafts stay in memory until you quit OpenDive.
-- **Toggle the sidebar** with `Ctrl+B`. Use the moon or sun at the bottom to change the theme.
+- **Hold the orb** to speak. Turn on **Hands-free** to listen continuously.
 - **Click the orb** (or tap `Ctrl+Shift+Space`) to type a command.
 - **Move your mouse** or press **`Esc`** at any time to immediately take back control.
-- **Right-click the orb** to sign in, toggle hands-free voice, mute, or quit. Closing the dashboard keeps the orb running.
+- **Right-click the orb** to open **Settings…**, toggle hands-free voice, mute, switch dark mode, hide the orb or quit. The tray icon can bring a hidden orb back.
+
+## Settings
+
+The Settings popup is the only window OpenDive has. It has three sections:
+
+- **Provider**: sign in with ChatGPT, or save an OpenAI-compatible API key, base URL and model.
+- **Appearance**: light or dark theme, and the orb color (purple, blue, teal, green, pink or orange).
+- **Voice**: start hands-free listening at launch, and speak replies aloud.
+
+Choices are saved to `.env` and apply right away.
 
 ## Developer setup
 

@@ -8,8 +8,8 @@ explicit ``sendPostedEvents`` flush does, as proven by direct probe:
 a plain widget survived repeated ``processEvents()`` calls but died
 under ``sendPostedEvents(widget, DeferredDelete)``.
 
-Without the flush, each DashboardWindow construction leaks its ~303
-widgets into the next test. By the time the suite reaches the desktop
+Without the flush, every window a test builds leaks its widgets into
+the next test. By the time the suite reaches the desktop
 lifecycle tests, ``QApplication.allWidgets()`` holds 10,000+ leaked
 widgets, and every ``app.setStyleSheet`` repolish over that pile takes
 minutes -- the full suite grinds to what looks like a hang.
@@ -34,8 +34,7 @@ def _flush_qt_deferred_deletions():
     if app is None:
         return
     # Flush every pending deferred deletion, not just one widget's:
-    # DashboardWindow's conversation refresh detaches cleared widgets
-    # with setParent(None) + deleteLater(), so those orphans are only
+    # Widgets detached with setParent(None) + deleteLater() are only
     # reclaimed by the global flush.
     app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     app.processEvents()
