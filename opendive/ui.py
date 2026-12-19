@@ -1,21 +1,16 @@
-"""Floating purple lava orb, status pill, breathing computer-use aura, and smooth ghost cursor."""
+"""Floating lava orb, status pill, breathing computer-use aura, and smooth ghost cursor."""
 from __future__ import annotations
 
 import math
 
 from PyQt6.QtCore import QEasingCurve, QElapsedTimer, QEvent, QObject, QPoint, QPointF, QRect, QRectF, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QFont, QFontMetrics, QFontMetricsF, QLinearGradient, QPainter, QPainterPath, QPen, QPolygonF, QRadialGradient
-from PyQt6.QtWidgets import (
-    QApplication, QDialog, QFormLayout, QFrame, QHBoxLayout, QLabel, QLineEdit,
-    QMenu, QPushButton, QVBoxLayout, QWidget,
-)
+from PyQt6.QtWidgets import QApplication, QLineEdit, QMenu, QWidget
 
-from . import DEFAULT_MODEL, env
-from .dashboard import OpenDiveWindow as OpenDiveWindow
-from .lava import animation_enabled, paint_orb
+from .lava import animation_enabled, paint_orb, tint
+from .settings import SettingsDialog as SettingsDialog
 from .style import IconButton, theme_qss
-from .client import validate_base_url
-from .win32_input import apply_window_theme, exclude_from_capture
+from .win32_input import exclude_from_capture
 
 AURA_LOW, AURA_HIGH = QColor("#c79bff"), QColor("#b478ff")
 BANNER_TEXT = "OpenDive is using your computer  ·  Move mouse or Esc to stop"
@@ -25,7 +20,7 @@ class FloatingOrb(QWidget):
     """Floating purple orb: click to type, hold to speak, right-click for menu."""
 
     chat_submitted = pyqtSignal(str)
-    open_app_requested = pyqtSignal()
+    settings_requested = pyqtSignal()
     stop_requested = pyqtSignal()
     voice_hold_started = pyqtSignal()
     voice_hold_finished = pyqtSignal()
@@ -95,8 +90,8 @@ class FloatingOrb(QWidget):
         self._listen.setStyleSheet("QPushButton { background: transparent; border: none; border-radius: 17px; }"
                                   "QPushButton:hover { background: rgba(147, 121, 225, 45); }")
         self._send.set_action("Send", "up", "#ffffff")
-        self._send.setStyleSheet("QPushButton { background: #7536c4; border: none; border-radius: 18px; }"
-                                 "QPushButton:hover { background: #8e75d1; }")
+        self._send.setStyleSheet(f"QPushButton {{ background: {tint(117, 54, 196).name()}; border: none; border-radius: 18px; }}"
+                                 f"QPushButton:hover {{ background: {tint(142, 117, 209).name()}; }}")
         fg = "#f4f4f6" if self.dark else "#141417"
         self._input.setStyleSheet(f"QLineEdit {{ background: transparent; border: none; color: {fg}; padding: 0; }}")
 
@@ -104,12 +99,17 @@ class FloatingOrb(QWidget):
         if self.muted:
             self._listen.set_action("Unmute", "mute", "#8d50dd")
         elif self.hands_free:
-            self._listen.set_action("Stop hands-free listening", "stop", "#a781fa" if self.dark else "#7536d0")
+            self._listen.set_action("Stop hands-free listening", "stop", tint(*QColor("#a781fa" if self.dark else "#7536d0").getRgb()[:3]).name())
         else:
             self._listen.set_action("Start hands-free listening", "wave", "#cdc8df" if self.dark else "#646171")
 
     def set_dark_mode(self, dark: bool) -> None:
         self.dark = bool(dark)
+        self._apply_input_style()
+        self.update()
+
+    def refresh_colors(self) -> None:
+        """Repaint after the orb color preset changes."""
         self._apply_input_style()
         self.update()
 
@@ -302,7 +302,7 @@ class FloatingOrb(QWidget):
     def build_menu(self) -> QMenu:
         menu = QMenu(self)
         menu.setStyleSheet(theme_qss(self.dark))
-        menu.addAction("Open OpenDive", self.open_app_requested.emit)
+        menu.addAction("Settings…", self.settings_requested.emit)
         menu.addAction("Quick chat bar", lambda: self.toggle_chat(True))
         hf = menu.addAction("Hands-free voice")
         hf.setCheckable(True)
@@ -349,7 +349,7 @@ class FloatingOrb(QWidget):
                   self.THINKING: .72, self.SPEAKING: .96}.get(self.state, 0.)
         bg = QColor("#242232" if self.dark else "#ffffff")
         ink = QColor("#f5f3ff" if self.dark else "#282439")
-        accent = QColor("#bfabff" if self.dark else "#7451c1")
+        accent = tint(*QColor("#bfabff" if self.dark else "#7451c1").getRgb()[:3])
         border = QColor("#524a67" if self.dark else "#dfdbe9")
 
         def capsule(rect, active=False):
@@ -390,7 +390,7 @@ class FloatingOrb(QWidget):
         c = self._play_btn_center()
         active_btn = listening or busy
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(accent if active_btn else QColor("#44365c" if self.dark else "#ede8fc"))
+        p.setBrush(accent if active_btn else tint(*QColor("#44365c" if self.dark else "#ede8fc").getRgb()[:3]))
         p.drawEllipse(c, self.PLAY_BTN_R, self.PLAY_BTN_R)
         p.setBrush(bg if active_btn else accent)
         if busy:
@@ -628,189 +628,3 @@ class GhostCursor(QObject):
             w.close()
             w.deleteLater()
         self._windows.clear()
-
-
-class ProviderDialog(QDialog):
-    """Popup dialog to connect ChatGPT subscription OAuth or an OpenAI/compatible API key."""
-
-    chatgpt_login_requested = pyqtSignal()
-    chatgpt_use_requested = pyqtSignal()
-    chatgpt_logout_requested = pyqtSignal()
-    api_key_saved = pyqtSignal(str, str, str)  # api_key, base_url, model
-
-    def __init__(self, *, email: str | None, model: str, dark: bool = False, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self._dark = bool(dark)
-        self.setWindowTitle("OpenDive")
-        self.setModal(True)
-        self.setFixedWidth(486)
-        self.setStyleSheet(theme_qss(self._dark))
-
-        root = QVBoxLayout(self)
-        root.setContentsMargins(22, 20, 22, 22)
-        root.addWidget(QLabel("Model provider", objectName="Heading"))
-        root.setSpacing(14)
-
-        # Card 1: ChatGPT subscription OAuth
-        cg = QFrame(objectName="Card")
-        cg_col = QVBoxLayout(cg)
-        cg_col.setContentsMargins(16, 14, 16, 14)
-        cg_col.setSpacing(8)
-        cg_title = QLabel("ChatGPT", objectName="Section")
-        cg_title.setFont(QFont("Segoe UI", 11, QFont.Weight.DemiBold))
-        cg_desc = QLabel("Use your ChatGPT subscription without an API key.", objectName="MutedText")
-        cg_desc.setWordWrap(True)
-        self._cg_status = QLabel("", objectName="MutedText")
-        self._cg_status.setTextFormat(Qt.TextFormat.PlainText)
-        self._cg_status.setWordWrap(True)
-        cg_col.addWidget(cg_title)
-        cg_col.addWidget(cg_desc)
-        cg_col.addWidget(self._cg_status)
-
-        cg_row = QHBoxLayout()
-        cg_row.setSpacing(8)
-        self._cg_login_btn = QPushButton("Sign in with ChatGPT", objectName="PrimaryBtn")
-        self._cg_login_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._cg_login_btn.clicked.connect(self._on_chatgpt_login)
-        self._cg_use_btn = QPushButton("Use ChatGPT")
-        self._cg_use_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._cg_use_btn.clicked.connect(self._on_use_chatgpt)
-        self._cg_logout_btn = QPushButton("Sign out")
-        self._cg_logout_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._cg_logout_btn.clicked.connect(self.chatgpt_logout_requested.emit)
-        cg_row.addWidget(self._cg_login_btn)
-        cg_row.addWidget(self._cg_use_btn)
-        cg_row.addWidget(self._cg_logout_btn)
-        cg_row.addStretch()
-        cg_col.addLayout(cg_row)
-        root.addWidget(cg)
-
-        # Card 2: API key
-        ak = QFrame(objectName="Card")
-        ak_col = QVBoxLayout(ak)
-        ak_col.setContentsMargins(16, 14, 16, 14)
-        ak_col.setSpacing(10)
-        ak_title = QLabel("API key", objectName="Section")
-        ak_title.setFont(QFont("Segoe UI", 11, QFont.Weight.DemiBold))
-        ak_desc = QLabel(
-            "Connect OpenAI or a compatible service such as OpenRouter.",
-            objectName="MutedText",
-        )
-        ak_desc.setWordWrap(True)
-        ak_col.addWidget(ak_title)
-        ak_col.addWidget(ak_desc)
-
-        form = QFormLayout()
-        form.setSpacing(8)
-        self._key_input = QLineEdit(env("OPENAI_API_KEY"))
-        self._key_input.setPlaceholderText("sk-...")
-        self._key_input.setEchoMode(QLineEdit.EchoMode.Password)
-        key_row = QHBoxLayout()
-        key_row.setSpacing(6)
-        key_row.addWidget(self._key_input, 1)
-        self._show_btn = QPushButton("Show", checkable=True)
-        self._show_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._show_btn.toggled.connect(self._toggle_key)
-        key_row.addWidget(self._show_btn)
-        form.addRow("API key", key_row)
-
-        self._base_input = QLineEdit(env("OPENDIVE_API_BASE_URL"))
-        self._base_input.setPlaceholderText("https://api.openai.com/v1 (optional)")
-        form.addRow("Base URL", self._base_input)
-
-        self._model_input = QLineEdit(model or DEFAULT_MODEL)
-        self._model_input.setPlaceholderText(DEFAULT_MODEL)
-        form.addRow("Model", self._model_input)
-        ak_col.addLayout(form)
-
-        self._api_msg = QLabel("")
-        self._api_msg.setTextFormat(Qt.TextFormat.PlainText)
-        self._api_msg.setStyleSheet("color: #622099; font-size: 8.5pt;" if not self._dark else "color: #e1caff; font-size: 8.5pt;")
-        self._api_msg.setWordWrap(True)
-        self._api_msg.hide()
-        ak_col.addWidget(self._api_msg)
-
-        ak_row = QHBoxLayout()
-        ak_row.addStretch()
-        cancel = QPushButton("Close")
-        cancel.setCursor(Qt.CursorShape.PointingHandCursor)
-        cancel.clicked.connect(self.reject)
-        save = QPushButton("Save and connect", objectName="PrimaryBtn")
-        save.setCursor(Qt.CursorShape.PointingHandCursor)
-        save.clicked.connect(self._on_save_api)
-        ak_row.addWidget(cancel)
-        ak_row.addWidget(save)
-        ak_col.addLayout(ak_row)
-        root.addWidget(ak)
-
-        self.set_chatgpt_account(email)
-
-    def showEvent(self, event) -> None:  # type: ignore[override]
-        super().showEvent(event)
-        apply_window_theme(self, self._dark)
-
-    def set_dark_mode(self, dark: bool) -> None:
-        self._dark = bool(dark)
-        self.setStyleSheet(theme_qss(self._dark))
-        apply_window_theme(self, self._dark)
-
-    def _status_color(self, kind: str) -> str:
-        if self._dark:
-            return {"ok": "#d5b0ff", "accent": "#c4a1ff", "err": "#e1caff"}.get(kind, "#9898a8")
-        return {"ok": "#6d37aa", "accent": "#7c3aed", "err": "#622099"}.get(kind, "#666676")
-
-    def set_chatgpt_account(self, email: str | None) -> None:
-        signed_in = bool(email)
-        col = self._status_color("ok" if signed_in else "muted")
-        self._cg_status.setStyleSheet(f"color: {col}; font-size: 9pt;")
-        self._cg_status.setText(f"✓ Signed in as {email}" if signed_in else "")
-        self._cg_status.setVisible(signed_in)
-        self._cg_login_btn.setText("Re-authenticate" if signed_in else "Sign in with ChatGPT")
-        self._cg_login_btn.setEnabled(True)
-        self._cg_use_btn.setVisible(signed_in)
-        self._cg_logout_btn.setVisible(signed_in)
-
-    def on_login_result(self, ok: bool, message: str, email: str | None = None) -> None:
-        self._cg_login_btn.setEnabled(True)
-        self._cg_status.show()
-        if ok:
-            self.set_chatgpt_account(email)
-            self._cg_status.setStyleSheet(f"color: {self._status_color('ok')}; font-size: 9pt; font-weight: 600;")
-            self._cg_status.setText(f"✓ {message}")
-            self.raise_()
-            self.activateWindow()
-        else:
-            self._cg_status.setStyleSheet(f"color: {self._status_color('err')}; font-size: 9pt;")
-            self._cg_status.setText(message)
-
-    def _on_chatgpt_login(self) -> None:
-        self._cg_status.show()
-        self._cg_login_btn.setEnabled(False)
-        self._cg_status.setStyleSheet(f"color: {self._status_color('accent')}; font-size: 9pt;")
-        self._cg_status.setText("Waiting for ChatGPT sign-in in your browser…")
-        self.chatgpt_login_requested.emit()
-
-    def _on_use_chatgpt(self) -> None:
-        self.chatgpt_use_requested.emit()
-        self.accept()
-
-    def _toggle_key(self, visible: bool) -> None:
-        self._key_input.setEchoMode(QLineEdit.EchoMode.Normal if visible else QLineEdit.EchoMode.Password)
-        self._show_btn.setText("Hide" if visible else "Show")
-
-    def _on_save_api(self) -> None:
-        key = self._key_input.text().strip()
-        base = self._base_input.text().strip().rstrip("/")
-        model = self._model_input.text().strip() or DEFAULT_MODEL
-        if not key:
-            self._api_msg.setText("Enter an API key first.")
-            self._api_msg.show()
-            return
-        err = validate_base_url(base)
-        if err:
-            self._api_msg.setText(err)
-            self._api_msg.show()
-            return
-        self._api_msg.hide()
-        self.api_key_saved.emit(key, base, model)
-        self.accept()

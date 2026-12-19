@@ -1,4 +1,4 @@
-"""OpenDive entrypoint: voice-first desktop orb or one-shot CLI."""
+"""OpenDive entrypoint: voice-first desktop orb with a settings popup, or one-shot CLI."""
 from __future__ import annotations
 
 import argparse
@@ -107,14 +107,15 @@ def _run_cli(goal: str, *, model: str | None, live_window: str | None = None) ->
             pill.close()
 
 
-def _run_desktop(model: str | None, *, background: bool = False, live_window: str | None = None) -> int:
+def _run_desktop(model: str | None, *, live_window: str | None = None) -> int:
     enable_dpi_awareness()
     if live_window is None:
         setup_windows_app(ROOT, ICON_PATH)
     from PyQt6.QtCore import QObject, QTimer, pyqtSignal, pyqtSlot
     from PyQt6.QtGui import QIcon
     from PyQt6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
-    from opendive.ui import ComputerUseOverlay, FloatingOrb, GhostCursor, OpenDiveWindow, ProviderDialog, StatusPill
+    from opendive.lava import set_orb_color
+    from opendive.ui import ComputerUseOverlay, FloatingOrb, GhostCursor, SettingsDialog, StatusPill
 
     app = QApplication(sys.argv)
     app.setApplicationName("OpenDive")
@@ -145,14 +146,13 @@ def _run_desktop(model: str | None, *, background: bool = False, live_window: st
             super().__init__()
             self._abort = threading.Event()
             self._busy = False
-            self._restore_window = False
-            self._provider_dialog: ProviderDialog | None = None
+            self._settings: SettingsDialog | None = None
+            self._tray = None
             self._speaker = Speaker()
             self._speak_replies = env_bool("OPENDIVE_SPEAK_REPLIES", False)
             self._dark = env("OPENDIVE_THEME", "light").lower() == "dark"
+            set_orb_color(env("OPENDIVE_ORB_COLOR", "purple").lower())
             self._client = CodexClient(model=model)
-            self._window = OpenDiveWindow(model_name=self._client.model, dark=self._dark)
-            self._window.setWindowIcon(icon)
             self._orb = FloatingOrb(account_label=self._account_email, dark=self._dark)
             self._pill = StatusPill(dark=self._dark)
             self._overlay = ComputerUseOverlay(app)
@@ -191,17 +191,7 @@ def _run_desktop(model: str | None, *, background: bool = False, live_window: st
             self.sig_account.connect(self._refresh_account)
             self.sig_login_result.connect(self._on_login_result)
 
-            self._window.goal_submitted.connect(self._start_goal)
-            self._window.stop_requested.connect(self._cancel)
-            self._window.hands_free_toggled.connect(self._set_hands_free)
-            self._window.voice_hold_started.connect(self._start_ptt)
-            self._window.voice_hold_finished.connect(self._stop_ptt)
-            self._window.muted_toggled.connect(self._orb.set_muted)
-            self._window.provider_requested.connect(self._open_provider_dialog)
-            self._window.quick_chat_requested.connect(lambda: self._orb.toggle_chat(True))
-            self._window.dark_mode_toggled.connect(self._set_dark_mode)
-
-            self._orb.open_app_requested.connect(self._show_window)
+            self._orb.settings_requested.connect(self._open_settings)
             self._orb.stop_requested.connect(self._cancel)
             self._orb.chat_submitted.connect(self._start_goal)
             self._orb.voice_hold_started.connect(self._start_ptt)
@@ -220,14 +210,12 @@ def _run_desktop(model: str | None, *, background: bool = False, live_window: st
                 self._orb.move(g.center().x() - self._orb.width() // 2, g.top() + 12)
             self._refresh_account()
             self._orb.show()
-            if not background:
-                self._show_window()
             self._setup_tray()
             self._setup_hotkeys()
             if env_bool("OPENDIVE_VOICE_LISTEN", False) and self._voice.available():
                 self._set_hands_free(True)
             if not auth.is_signed_in() and not self._client._use_api_key:
-                self._show_status("Add a provider for screen tasks", auto_hide_ms=3500)
+                self._show_status("Right-click for Settings to add a provider", auto_hide_ms=4500)
 
         def _account_email(self) -> str | None:
             return (auth.account_email() or "ChatGPT") if auth.is_signed_in() else None
@@ -237,26 +225,57 @@ def _run_desktop(model: str | None, *, background: bool = False, live_window: st
             email = self._account_email()
             tip = (f"Active: {self._client.provider_summary}"
                    + (f" ({email})" if email and not self._client._use_api_key else ""))
-            self._window.set_provider_summary(
-                self._client.provider_summary, tip, connected=bool(email or self._client._use_api_key)
-            )
-            if self._provider_dialog is not None:
-                self._provider_dialog.set_chatgpt_account(email)
+            connected = bool(email or self._client._use_api_key)
+            if self._tray is not None:
+                self._tray.setToolTip(f"OpenDive · {tip}" if connected else "OpenDive")
+            if self._settings is not None:
+                self._settings.set_chatgpt_account(email)
+                self._settings.set_provider_summary(tip if connected else "")
 
-        def _open_provider_dialog(self) -> None:
-            dlg = ProviderDialog(
-                email=self._account_email(), model=self._client.model, dark=self._dark, parent=self._window
-            )
-            self._provider_dialog = dlg
-            dlg.chatgpt_login_requested.connect(self._start_login)
-            dlg.chatgpt_use_requested.connect(self._use_chatgpt_provider)
-            dlg.chatgpt_logout_requested.connect(self._sign_out)
-            dlg.api_key_saved.connect(self._save_api_provider)
-            try:
-                dlg.exec()
-            finally:
-                self._provider_dialog = None
-                dlg.deleteLater()
+        def _open_settings(self) -> None:
+            if self._settings is None:
+                dlg = SettingsDialog(
+                    email=self._account_email(), model=self._client.model, dark=self._dark,
+                    orb_color=env("OPENDIVE_ORB_COLOR", "purple").lower(),
+                    speak_replies=self._speak_replies,
+                    listen_on_start=env_bool("OPENDIVE_VOICE_LISTEN", False),
+                )
+                dlg.setWindowIcon(icon)
+                dlg.chatgpt_login_requested.connect(self._start_login)
+                dlg.chatgpt_use_requested.connect(self._use_chatgpt_provider)
+                dlg.chatgpt_logout_requested.connect(self._sign_out)
+                dlg.api_key_saved.connect(self._save_api_provider)
+                dlg.dark_mode_toggled.connect(self._set_dark_mode)
+                dlg.orb_color_changed.connect(self._set_orb_color)
+                dlg.speak_replies_toggled.connect(self._set_speak_replies)
+                dlg.listen_on_start_toggled.connect(
+                    lambda on: save_env({"OPENDIVE_VOICE_LISTEN": "1" if on else "0"}))
+                dlg.finished.connect(self._settings_closed)
+                self._settings = dlg
+                self._refresh_account()
+            if self._settings.isMinimized():
+                self._settings.showNormal()
+            self._settings.show()
+            self._settings.raise_()
+            self._settings.activateWindow()
+
+        def _settings_closed(self) -> None:
+            if self._settings is not None:
+                self._settings.deleteLater()
+                self._settings = None
+
+        def _set_orb_color(self, name: str) -> None:
+            name = set_orb_color(name)
+            self._orb.refresh_colors()
+            if self._settings is not None:
+                self._settings.set_orb_color(name)
+            save_env({"OPENDIVE_ORB_COLOR": name})
+
+        def _set_speak_replies(self, on: bool) -> None:
+            self._speak_replies = bool(on)
+            if not on:
+                self._speaker.stop()
+            save_env({"OPENDIVE_SPEAK_REPLIES": "1" if on else "0"})
 
         def _use_chatgpt_provider(self) -> None:
             save_env({"OPENDIVE_USE_API_KEY": "0"})
@@ -273,34 +292,19 @@ def _run_desktop(model: str | None, *, background: bool = False, live_window: st
             self._refresh_account()
             self._show_status(f"Saved API provider: {self._client.provider_summary}.")
 
-        def _show_window(self) -> None:
-            if self._window.isMinimized():
-                self._window.showNormal()
-            self._window.show()
-            self._window.raise_()
-            self._window.activateWindow()
-
         def _set_dark_mode(self, dark: bool) -> None:
             self._dark = bool(dark)
-            self._window.set_dark_mode(self._dark)
             self._orb.set_dark_mode(self._dark)
             self._pill.set_dark_mode(self._dark)
-            if self._provider_dialog is not None:
-                self._provider_dialog.set_dark_mode(self._dark)
+            if self._settings is not None:
+                self._settings.set_dark_mode(self._dark)
             save_env({"OPENDIVE_THEME": "dark" if self._dark else "light"})
 
         def _set_state(self, state: str) -> None:
             self._orb.set_state(state)
-            self._window.set_state(state)
 
         def _on_computer_use(self, active: bool) -> None:
             self._overlay.set_active(active)
-            if active and self._window.isVisible():
-                self._restore_window = True
-                self._window.hide()
-            elif not active and self._restore_window:
-                self._restore_window = False
-                self._show_window()
 
         def _setup_tray(self) -> None:
             if not QSystemTrayIcon.isSystemTrayAvailable():
@@ -309,19 +313,24 @@ def _run_desktop(model: str | None, *, background: bool = False, live_window: st
             tray = QSystemTrayIcon(icon, app)
             tray.setToolTip("OpenDive")
             menu = QMenu()
-            menu.addAction("Open OpenDive", self._show_window)
+            menu.addAction("Show orb", self._show_orb)
             menu.addAction("Quick chat bar", lambda: self._orb.toggle_chat(True))
+            menu.addAction("Settings…", self._open_settings)
             menu.addAction("Sign in with ChatGPT", self._start_login)
             menu.addSeparator()
             menu.addAction("Quit OpenDive", self.shutdown)
             tray.setContextMenu(menu)
             tray.activated.connect(
-                lambda r: self._show_window()
+                lambda r: self._show_orb()
                 if r in {QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick}
                 else None
             )
             tray.show()
             self._tray = tray
+
+        def _show_orb(self) -> None:
+            self._orb.show()
+            self._orb.raise_()
 
         def _setup_hotkeys(self) -> None:
             self._listener = None
@@ -370,17 +379,14 @@ def _run_desktop(model: str | None, *, background: bool = False, live_window: st
                 ok = False
                 error = f"Mic error: {exc}"
             self._orb.set_hands_free(ok)
-            self._window.set_hands_free(ok)
             self._show_status(error or ("Listening…" if ok else ""), auto_hide_ms=5500 if error else 1600)
 
         def _on_muted(self, muted: bool) -> None:
-            self._window.set_muted(muted)
             if muted:
                 self._discard_voice()
                 self._speaker.stop()
                 self._voice.set_hands_free(False)
                 self._orb.set_hands_free(False)
-                self._window.set_hands_free(False)
 
         def _on_speech_barge_in(self) -> None:
             if self._busy or self._transcribing or self._orb.muted or not self._orb.hands_free:
@@ -471,14 +477,13 @@ def _run_desktop(model: str | None, *, background: bool = False, live_window: st
             self._abort.clear()
             self._speaker.stop()
             self._voice.set_paused(True)
-            self._window.add_message("user", goal)
             self._set_state(FloatingOrb.THINKING)
             self._show_status("Thinking…")
             threading.Thread(
-                target=self._run_worker, args=(goal, self._window.chat_id), name="opendive-agent", daemon=True
+                target=self._run_worker, args=(goal,), name="opendive-agent", daemon=True
             ).start()
 
-        def _run_worker(self, goal: str, chat_id: int) -> None:
+        def _run_worker(self, goal: str) -> None:
             def on_event(kind: str, val) -> None:
                 if kind in {"status", "thinking"} and isinstance(val, str):
                     self.sig_status.emit(val)
@@ -493,7 +498,7 @@ def _run_desktop(model: str | None, *, background: bool = False, live_window: st
                 elif kind == "cursor_clear":
                     self.sig_cursor_clear.emit()
 
-            report = self._agent.run(goal, chat_id=chat_id, should_abort=self._abort.is_set, on_event=on_event)
+            report = self._agent.run(goal, should_abort=self._abort.is_set, on_event=on_event)
             self.sig_reply.emit(report.reply, report.ok)
 
         def _confirm(self, reason: str, summary: str) -> bool:
@@ -518,7 +523,6 @@ def _run_desktop(model: str | None, *, background: bool = False, live_window: st
         def _show_status(self, text: str, *, auto_hide_ms: int = 0) -> None:
             self._hide_timer.stop()
             self._orb.set_status_text(text)
-            self._window.set_state(self._orb.state, text)
             if auto_hide_ms > 0 and text:
                 self._hide_timer.start(auto_hide_ms)
 
@@ -529,7 +533,6 @@ def _run_desktop(model: str | None, *, background: bool = False, live_window: st
             self._on_computer_use(False)
             self._cursor.clear()
             self._voice.set_paused(False)
-            self._window.add_message("assistant", text)
             self._set_state(FloatingOrb.IDLE)
             self._show_status(text, auto_hide_ms=max(3500, min(9000, 2200 + 35 * len(text))))
             if ok and self._speak_replies and not self._orb.muted and not self._abort.is_set():
@@ -562,10 +565,8 @@ def _run_desktop(model: str | None, *, background: bool = False, live_window: st
         def _on_login_result(self, ok: bool, message: str) -> None:
             self._refresh_account()
             self._show_status(message, auto_hide_ms=3500)
-            if ok:
-                self._show_window()
-            if self._provider_dialog is not None:
-                self._provider_dialog.on_login_result(ok, message, self._account_email())
+            if self._settings is not None:
+                self._settings.on_login_result(ok, message, self._account_email())
 
         def _sign_out(self) -> None:
             auth.sign_out()
@@ -585,7 +586,8 @@ def _run_desktop(model: str | None, *, background: bool = False, live_window: st
             self._overlay.close()
             self._cursor.close()
             self._pill.hide()
-            self._window.hide()
+            if self._settings is not None:
+                self._settings.hide()
             self._orb.hide()
             if self._tray is not None:
                 self._tray.hide()
@@ -603,7 +605,7 @@ def main(argv: list[str] | None = None) -> int:
                         help="Opt into OpenAI Realtime for one exact Windows test window title (API key required)")
     parser.add_argument("--login", action="store_true", help="Sign in with ChatGPT subscription OAuth")
     parser.add_argument("--logout", action="store_true", help="Sign out and clear stored token")
-    parser.add_argument("--background", action="store_true", help="Start minimized to the floating orb and tray")
+    parser.add_argument("--background", action="store_true", help=argparse.SUPPRESS)  # kept for old shortcuts
     args = parser.parse_args(argv)
 
     handlers: list[logging.Handler] = [logging.StreamHandler()]
@@ -625,7 +627,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.goal:
         return _run_cli(" ".join(args.goal), model=args.model, live_window=args.live_window)
-    return _run_desktop(model=args.model, background=args.background, live_window=args.live_window)
+    return _run_desktop(model=args.model, live_window=args.live_window)
 
 
 if __name__ == "__main__":

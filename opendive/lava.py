@@ -38,6 +38,44 @@ def _lens(size: int):
     return x * refract, y * refract, light[:, :, None], glints
 
 
+# Orb color presets: degrees of hue rotation applied to the original violet liquid.
+ORB_COLORS = {"purple": 0, "blue": -52, "teal": -100, "green": -140, "pink": 48, "orange": 128}
+DEFAULT_ORB_COLOR = "purple"
+_orb_color = DEFAULT_ORB_COLOR
+
+
+@lru_cache(maxsize=8)
+def _hue_matrix(degrees: float) -> np.ndarray:
+    c, s = math.cos(math.radians(degrees)), math.sin(math.radians(degrees))
+    return np.array([
+        [0.213 + 0.787 * c - 0.213 * s, 0.715 - 0.715 * c - 0.715 * s, 0.072 - 0.072 * c + 0.928 * s],
+        [0.213 - 0.213 * c + 0.143 * s, 0.715 + 0.285 * c + 0.140 * s, 0.072 - 0.072 * c - 0.283 * s],
+        [0.213 - 0.213 * c - 0.787 * s, 0.715 - 0.715 * c + 0.715 * s, 0.072 + 0.928 * c + 0.072 * s],
+    ], np.float32)
+
+
+def set_orb_color(name: str) -> str:
+    """Select an orb color preset by name; unknown names fall back to purple."""
+    global _orb_color
+    _orb_color = name if name in ORB_COLORS else DEFAULT_ORB_COLOR
+    return _orb_color
+
+
+def orb_color() -> str:
+    return _orb_color
+
+
+def tint(r: int, g: int, b: int, a: int = 255, *, name: str | None = None) -> QColor:
+    """Shift one of the orb's violet design colors to the selected (or named) preset."""
+    rgb = _hue_matrix(ORB_COLORS.get(name or _orb_color, 0)) @ np.array([r, g, b], np.float32)
+    return QColor(*(int(v) for v in np.clip(rgb, 0, 255)), a)
+
+
+@lru_cache(maxsize=8)
+def _colors(name: str) -> np.ndarray:
+    return np.clip(_COLORS @ _hue_matrix(ORB_COLORS[name]).T, 0, 255).astype(np.float32)
+
+
 def _spectrum():
     # Violet pools, lavender edges and a white reflection on the liquid.
     stops = [
@@ -69,13 +107,16 @@ def _liquid(size: int, t: float, energy: float) -> QImage:
     v = y + 0.38 * np.cos(2.6 * x - t + 1.4 * np.sin(2.2 * y + t)) + 0.11 * np.sin(5 * u + t)
     field = 0.49 + 0.24 * np.sin(3.6 * v + 2.3 * u + 2 * t) + 0.19 * np.cos(4.7 * u - 1.9 * v - t)
     field += 0.095 * np.sin(6.2 * v - 3 * u + t) + 0.07 * y + 0.055 * energy
-    rgb = _COLORS[np.clip(field * 1023, 0, 1023).astype(np.int32)] * light + reflections
+    rgb = _colors(_orb_color)[np.clip(field * 1023, 0, 1023).astype(np.int32)] * light + reflections
     pixels = np.minimum(rgb, 255).astype(np.uint8)
     return QImage(pixels.data, size, size, pixels.strides[0], QImage.Format.Format_RGB888).copy()
 
 
-def paint_orb(painter: QPainter, rect: QRectF, seconds: float, *, energy: float = 0.0) -> None:
-    """Paint a glass sphere at the device's pixel density, with the original cursor mark."""
+def paint_orb(painter: QPainter, rect: QRectF, seconds: float, *, energy: float = 0.0, muted: bool = False) -> None:
+    """Paint a glass sphere at the device's pixel density, with the original cursor mark.
+
+    ``muted`` drains the colour, for a microphone that is off.
+    """
     p = painter
     p.save()
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -86,8 +127,8 @@ def paint_orb(painter: QPainter, rect: QRectF, seconds: float, *, energy: float 
     t = math.tau * (seconds % 12) / 12
     p.setPen(Qt.PenStyle.NoPen)
     halo = QRadialGradient(QPointF(0, 0.06), 1.28)
-    halo.setColorAt(0.66, QColor(132, 54, 231, round(78 + 65 * energy)))
-    halo.setColorAt(1, QColor(151, 92, 250, 0))
+    halo.setColorAt(0.66, QColor(70, 70, 80, 60) if muted else tint(132, 54, 231, round(78 + 65 * energy)))
+    halo.setColorAt(1, tint(151, 92, 250, 0))
     p.setBrush(halo)
     p.drawEllipse(QPointF(0, 0.06), 1.28, 1.28)
     size = min(240, max(64, round(2 * r * p.device().devicePixelRatioF())))
@@ -95,7 +136,10 @@ def paint_orb(painter: QPainter, rect: QRectF, seconds: float, *, energy: float 
     circle = QPainterPath()
     circle.addEllipse(QPointF(), 1, 1)
     p.setClipPath(circle, Qt.ClipOperation.IntersectClip)
-    p.drawImage(QRectF(-1, -1, 2, 2), _liquid(size, t, energy))
+    liquid = _liquid(size, t, energy)
+    if muted:
+        liquid = liquid.convertToFormat(QImage.Format.Format_Grayscale8)
+    p.drawImage(QRectF(-1, -1, 2, 2), liquid)
     # Tiny points travel through the fluid at varying depths.
     p.setBrush(QColor(255, 253, 255, 186))
     for i in range(13):
@@ -104,12 +148,13 @@ def paint_orb(painter: QPainter, rect: QRectF, seconds: float, *, energy: float 
         radius = 0.006 + 0.004 * (i % 3)
         p.drawEllipse(QPointF(d * math.cos(a), d * math.sin(a)), radius, radius)
     shade = QRadialGradient(QPointF(0, 0.04), 0.72)
-    shade.setColorAt(0.15, QColor(53, 9, 113, 120))
-    shade.setColorAt(1, QColor(69, 19, 122, 0))
+    shade.setColorAt(0.15, QColor(40, 40, 46, 90) if muted else tint(53, 9, 113, 120))
+    shade.setColorAt(1, tint(69, 19, 122, 0))
     p.setBrush(shade)
     p.drawEllipse(QPointF(0, 0.04), 0.72, 0.72)
     mark = _mark()
-    s = 0.42 if r > 40 else 0.48
+    # A small mark keeps the liquid the main thing you see.
+    s = 0.34 if r > 40 else 0.38
     p.drawPixmap(QRectF(-s, -s, s * 2, s * 2), mark, QRectF(mark.rect()))
     p.restore()
     p.setPen(QPen(QColor(243, 236, 255, 178), 0.014))

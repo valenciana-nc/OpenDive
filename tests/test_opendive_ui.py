@@ -4,13 +4,14 @@ from __future__ import annotations
 import unittest
 from unittest.mock import patch
 
-from PyQt6.QtCore import QObject, Qt
+from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QImage, QPainter
-from PyQt6.QtWidgets import QApplication, QPushButton, QStyleOptionButton, QLabel, QLineEdit
+from PyQt6.QtWidgets import QApplication, QLabel, QLineEdit, QPushButton, QStyleOptionButton
 
 import main as app_main
 from opendive.agent import RunReport
-from opendive.ui import ComputerUseOverlay, FloatingOrb, GhostCursor, OpenDiveWindow, ProviderDialog, StatusPill, paint_orb
+from opendive import lava
+from opendive.ui import ComputerUseOverlay, FloatingOrb, GhostCursor, SettingsDialog, StatusPill, paint_orb
 
 
 class OpenDiveUiTests(unittest.TestCase):
@@ -96,6 +97,11 @@ class OpenDiveUiTests(unittest.TestCase):
             actions = {a.text(): a for a in menu.actions() if a.text()}
             self.assertIn("Quit OpenDive", actions)
             self.assertIn("Hide orb", actions)
+            self.assertNotIn("Open OpenDive", actions)
+            settings = []
+            orb.settings_requested.connect(lambda: settings.append(True))
+            actions["Settings…"].trigger()
+            self.assertEqual(settings, [True])
             actions["Quit OpenDive"].trigger()
             self.assertEqual(quits, [True])
             menu.deleteLater()
@@ -139,68 +145,26 @@ class OpenDiveUiTests(unittest.TestCase):
             orb.close()
             orb.deleteLater()
 
-    def test_chat_search_drafts_and_busy_state(self) -> None:
-        win = OpenDiveWindow(model_name="test")
-        try:
-            win.add_message("user", "Make a note")
-            win.add_message("assistant", "Opened Notepad")
-            win._input.setText("unfinished")
-            win.new_chat()
-            self.assertEqual(win._input.text(), "")
-            self.assertIsNotNone(win._welcome)
-            win.add_message("user", "Second task")
-            win.set_state("thinking")
-            win.new_chat()
-            self.assertEqual(win.chat_id, 1)
-            win.set_state("idle")
-            win._find_chat()
-            win._search.setText("NOTEPAD")
-            self.assertEqual(win._list.count(), 1)
-            win._open_first_result()
-            self.assertEqual(win.chat_id, 0)
-            self.assertEqual(win._input.text(), "unfinished")
-            self.assertEqual(win._list.count(), 2)
-            self.assertIsNone(win._welcome)
-        finally:
-            win.deleteLater()
+    def test_orb_color_presets_recolor_the_liquid(self) -> None:
+        def render():
+            img = QImage(64, 64, QImage.Format.Format_ARGB32_Premultiplied)
+            img.fill(Qt.GlobalColor.transparent)
+            painter = QPainter(img)
+            paint_orb(painter, img.rect().toRectF(), 0.7)
+            painter.end()
+            return img
 
-    def test_dashboard_text_and_no_embedded_orb(self) -> None:
-        win = OpenDiveWindow(model_name="test")
         try:
-            self.assertFalse(any(type(w).__name__ == "MiniOrb" for w in win.findChildren(QObject)))
-            for dark in (False, True):
-                win.set_dark_mode(dark)
-                texts = [label.text() for label in win.findChildren(QLabel)]
-                texts.extend(edit.placeholderText() for edit in win.findChildren(QLineEdit))
-                for btn in win.findChildren(QPushButton):
-                    option = QStyleOptionButton()
-                    btn.initStyleOption(option)
-                    self.assertEqual(option.text, btn.text())
-                    texts.append(option.text)
-                self.assertIn("New chat", texts)
-                self.assertIn("Hold to talk", texts)
-                for text in texts:
-                    self.assertNotRegex(text, r"[\u00c2\u00c3\u00e2\ufffd]")
+            self.assertEqual(lava.set_orb_color("nope"), "purple")
+            purple = render()
+            self.assertEqual(lava.set_orb_color("teal"), "teal")
+            teal = render()
+            self.assertNotEqual(purple, teal)
+            c = teal.pixelColor(20, 44)
+            self.assertGreater(c.green(), c.red())
+            self.assertEqual(lava.tint(10, 20, 30, name="purple").getRgb()[:3], (10, 20, 30))
         finally:
-            win.deleteLater()
-
-    def test_long_reply_wraps_in_compact_layout(self) -> None:
-        win = OpenDiveWindow(model_name="test")
-        win.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
-        win.resize(540, 440)
-        win.show()
-        try:
-            self.assertTrue(win._sidebar.isHidden())
-            win._toggle_sidebar()
-            win.add_message("assistant", "longfilename" * 80)
-            for _ in range(4):
-                self.app.processEvents()
-            self.assertLessEqual(win._feed_host.width(), win._scroll.viewport().width())
-            self.assertGreater(win._scroll.verticalScrollBar().maximum(), 0)
-            self.assertTrue(win._intro.isHidden())
-        finally:
-            win.hide()
-            win.deleteLater()
+            lava.set_orb_color("purple")
 
     def test_status_pill_updates_and_hides_on_empty(self) -> None:
         orb = FloatingOrb()
@@ -234,56 +198,14 @@ class OpenDiveUiTests(unittest.TestCase):
         self.assertEqual(overlay._windows, [])
         self.assertEqual(cursor._windows, [])
 
-    def test_desktop_window_messages_controls_and_close_to_orb(self) -> None:
-        win = OpenDiveWindow(model_name="gpt-6.1-terra")
-        goals = []
-        provider_clicks = []
-        theme_events = []
-        win.goal_submitted.connect(goals.append)
-        win.provider_requested.connect(lambda: provider_clicks.append(True))
-        win.dark_mode_toggled.connect(theme_events.append)
-        try:
-            self.assertFalse(win._dark)
-            self.assertEqual(win._theme_btn.text(), "Dark mode")
-            self.assertIn("#ffffff", win.styleSheet())
-            win._theme_btn.click()
-            self.assertEqual(theme_events, [True])
-            win.set_dark_mode(True)
-            self.assertEqual(win._theme_btn.text(), "Light mode")
-            self.assertIn("#181818", win.styleSheet())
-            win.set_dark_mode(False)
-            self.assertEqual(win._theme_btn.text(), "Dark mode")
-
-            self.assertEqual(win._provider_btn.text(), "Add provider")
-            win._provider_btn.click()
-            self.assertEqual(provider_clicks, [True])
-            win.set_provider_summary("gpt-6.1-terra · ChatGPT")
-            self.assertIn("ChatGPT", win._subtitle.text())
-            win.set_hands_free(True)
-            self.assertTrue(win._hf_btn.isChecked())
-            win._input.setText("Open Notepad")
-            win._on_submit()
-            self.assertEqual(goals, ["Open Notepad"])
-            win.add_message("user", "Open Notepad")
-            win.add_message("assistant", "Opened Notepad.")
-            self.assertIsNone(win._welcome)
-            win.set_state("thinking", "Working…")
-            self.assertEqual(win._send_btn.text(), "Stop (Esc)")
-            win.set_state("idle")
-            self.assertEqual(win._send_btn.text(), "Send")
-            win.show()
-            win.close()  # hides to orb instead of quitting
-            self.assertFalse(win.isVisible())
-        finally:
-            win.deleteLater()
-
-    def test_provider_dialog_validates_and_emits_api_key_or_chatgpt(self) -> None:
-        dlg = ProviderDialog(email="dev@example.com", model="gpt-6.1-terra")
+    def test_settings_provider_validates_and_emits_api_key_or_chatgpt(self) -> None:
+        dlg = SettingsDialog(email="dev@example.com", model="gpt-6.1-terra", provider_summary="ChatGPT")
         saved = []
         used_cg = []
         dlg.api_key_saved.connect(lambda k, b, m: saved.append((k, b, m)))
         dlg.chatgpt_use_requested.connect(lambda: used_cg.append(True))
         try:
+            self.assertIn("ChatGPT", dlg._active.text())
             self.assertIn("dev@example.com", dlg._cg_status.text())
             dlg._key_input.setText("")
             dlg._on_save_api()
@@ -311,6 +233,43 @@ class OpenDiveUiTests(unittest.TestCase):
             dlg.on_login_result(True, "Signed in as dev@example.com — ChatGPT is active.", "dev@example.com")
             self.assertTrue(dlg._cg_login_btn.isEnabled())
             self.assertIn("✓", dlg._cg_status.text())
+        finally:
+            dlg.deleteLater()
+
+    def test_settings_appearance_and_voice_options(self) -> None:
+        dlg = SettingsDialog(email=None, model="m", orb_color="pink", speak_replies=True)
+        events = []
+        dlg.dark_mode_toggled.connect(lambda v: events.append(("dark", v)))
+        dlg.orb_color_changed.connect(lambda v: events.append(("color", v)))
+        dlg.speak_replies_toggled.connect(lambda v: events.append(("speak", v)))
+        dlg.listen_on_start_toggled.connect(lambda v: events.append(("listen", v)))
+        try:
+            self.assertIn("No provider", dlg._active.text())
+            self.assertTrue(dlg._swatches["pink"].isChecked())
+            self.assertTrue(dlg._speak.isChecked())
+            self.assertFalse(dlg._listen.isChecked())
+            dlg.show_section(1)
+            self.assertEqual(dlg._pages.currentIndex(), 1)
+            self.assertTrue(dlg._theme.button(0).isChecked())
+            dlg._theme.button(1).click()
+            dlg._swatches["blue"].click()
+            dlg._speak.click()
+            dlg._listen.click()
+            self.assertEqual(events, [("dark", True), ("color", "blue"), ("speak", False), ("listen", True)])
+            dlg.set_dark_mode(True)
+            self.assertIn("#181818", dlg.styleSheet())
+            self.assertTrue(dlg._theme.button(1).isChecked())
+            dlg.set_orb_color("teal")
+            self.assertTrue(dlg._swatches["teal"].isChecked())
+
+            texts = [label.text() for label in dlg.findChildren(QLabel)]
+            texts.extend(edit.placeholderText() for edit in dlg.findChildren(QLineEdit))
+            for btn in dlg.findChildren(QPushButton):
+                option = QStyleOptionButton()
+                btn.initStyleOption(option)
+                texts.append(option.text)
+            for text in texts:
+                self.assertNotRegex(text, r"[\u00c2\u00c3\u00e2\ufffd]")
         finally:
             dlg.deleteLater()
 
