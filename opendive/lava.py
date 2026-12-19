@@ -74,8 +74,11 @@ def _liquid(size: int, t: float, energy: float) -> QImage:
     return QImage(pixels.data, size, size, pixels.strides[0], QImage.Format.Format_RGB888).copy()
 
 
-def paint_orb(painter: QPainter, rect: QRectF, seconds: float, *, energy: float = 0.0) -> None:
-    """Paint a glass sphere at the device's pixel density, with the original cursor mark."""
+def paint_orb(painter: QPainter, rect: QRectF, seconds: float, *, energy: float = 0.0, muted: bool = False) -> None:
+    """Paint a glass sphere at the device's pixel density, with the original cursor mark.
+
+    ``muted`` drains the colour, for a microphone that is off.
+    """
     p = painter
     p.save()
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -86,7 +89,7 @@ def paint_orb(painter: QPainter, rect: QRectF, seconds: float, *, energy: float 
     t = math.tau * (seconds % 12) / 12
     p.setPen(Qt.PenStyle.NoPen)
     halo = QRadialGradient(QPointF(0, 0.06), 1.28)
-    halo.setColorAt(0.66, QColor(132, 54, 231, round(78 + 65 * energy)))
+    halo.setColorAt(0.66, QColor(70, 70, 80, 60) if muted else QColor(132, 54, 231, round(78 + 65 * energy)))
     halo.setColorAt(1, QColor(151, 92, 250, 0))
     p.setBrush(halo)
     p.drawEllipse(QPointF(0, 0.06), 1.28, 1.28)
@@ -95,7 +98,10 @@ def paint_orb(painter: QPainter, rect: QRectF, seconds: float, *, energy: float 
     circle = QPainterPath()
     circle.addEllipse(QPointF(), 1, 1)
     p.setClipPath(circle, Qt.ClipOperation.IntersectClip)
-    p.drawImage(QRectF(-1, -1, 2, 2), _liquid(size, t, energy))
+    liquid = _liquid(size, t, energy)
+    if muted:
+        liquid = liquid.convertToFormat(QImage.Format.Format_Grayscale8)
+    p.drawImage(QRectF(-1, -1, 2, 2), liquid)
     # Tiny points travel through the fluid at varying depths.
     p.setBrush(QColor(255, 253, 255, 186))
     for i in range(13):
@@ -104,12 +110,13 @@ def paint_orb(painter: QPainter, rect: QRectF, seconds: float, *, energy: float 
         radius = 0.006 + 0.004 * (i % 3)
         p.drawEllipse(QPointF(d * math.cos(a), d * math.sin(a)), radius, radius)
     shade = QRadialGradient(QPointF(0, 0.04), 0.72)
-    shade.setColorAt(0.15, QColor(53, 9, 113, 120))
+    shade.setColorAt(0.15, QColor(40, 40, 46, 90) if muted else QColor(53, 9, 113, 120))
     shade.setColorAt(1, QColor(69, 19, 122, 0))
     p.setBrush(shade)
     p.drawEllipse(QPointF(0, 0.04), 0.72, 0.72)
     mark = _mark()
-    s = 0.42 if r > 40 else 0.48
+    # A small mark keeps the liquid the main thing you see.
+    s = 0.34 if r > 40 else 0.38
     p.drawPixmap(QRectF(-s, -s, s * 2, s * 2), mark, QRectF(mark.rect()))
     p.restore()
     p.setPen(QPen(QColor(243, 236, 255, 178), 0.014))
