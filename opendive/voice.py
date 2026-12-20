@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import io
 import logging
-import os
 import sys
 import threading
 import time
@@ -26,9 +25,9 @@ try:
 except (ImportError, OSError):
     sd = None
 
-_whisper_model = None
+_moonshine_model = None
 _vad_session = None
-_whisper_lock = threading.Lock()
+_moonshine_lock = threading.Lock()
 
 
 def pcm16_to_wav(pcm: bytes, sample_rate: int = SAMPLE_RATE) -> bytes:
@@ -41,44 +40,60 @@ def pcm16_to_wav(pcm: bytes, sample_rate: int = SAMPLE_RATE) -> bytes:
     return buf.getvalue()
 
 
-def _load_local_whisper():
-    global _whisper_model
-    with _whisper_lock:
-        if _whisper_model is not None:
-            return _whisper_model
-        from faster_whisper import WhisperModel
-        model = env("OPENDIVE_WHISPER_MODEL")
-        if not model:
-            setup_voice.install()
-            model = str(setup_voice.LOCAL_ENGLISH)
-        threads = max(4, min(12, (os.cpu_count() or 4) - 2))
-        _whisper_model = WhisperModel(model, device="cpu", compute_type="int8", cpu_threads=threads)
-        return _whisper_model
+def _load_local_moonshine():
+    global _moonshine_model
+    with _moonshine_lock:
+        if _moonshine_model is not None:
+            return _moonshine_model
+        from moonshine_voice import ModelArch, Transcriber
+        setup_voice.install()
+        _moonshine_model = Transcriber(str(setup_voice.MOONSHINE_ENGLISH), ModelArch.MEDIUM_STREAMING)
+        return _moonshine_model
+
+
+def _transcribe_moonshine(audio: np.ndarray) -> str:
+    model = _load_local_moonshine()
+    with _moonshine_lock:  # one native transcriber handle; calls are serialized
+        transcript = model.transcribe_without_streaming(audio.tolist(), SAMPLE_RATE)
+    return " ".join(line.text.strip() for line in transcript.lines if line.text.strip())
+
+
+def local_engine_ready() -> bool:
+    """True when the offline engine is loaded."""
+    return _moonshine_model is not None
+
+
+def _load_vad_session():
+    import onnxruntime
+
+    if not setup_voice.VAD_MODEL.is_file():
+        setup_voice.install()
+    opts = onnxruntime.SessionOptions()
+    opts.inter_op_num_threads = opts.intra_op_num_threads = 1
+    opts.enable_cpu_mem_arena = False
+    opts.log_severity_level = 4
+    return onnxruntime.InferenceSession(str(setup_voice.VAD_MODEL), sess_options=opts,
+                                        providers=["CPUExecutionProvider"])
 
 
 def warm_up_voice() -> None:
     """Load installed weights in the background, without opening the microphone."""
     global _vad_session
     try:
-        from faster_whisper.vad import get_vad_model
-        session = get_vad_model().session
+        session = _load_vad_session()
         if {i.name for i in session.get_inputs()} == {"input", "h", "c"}:
             _vad_session = session
-    except ImportError:
-        return
     except Exception as exc:
         log.warning("Using energy-based speech detection: %s", exc)
-    # Preload a configured model too, so the first command is not slowed by loading it.
+    # Preload the model too, so the first command is not slowed by loading it.
     try:
-        _load_local_whisper()
-    except ImportError:
-        pass
+        _load_local_moonshine()
     except Exception as exc:
         log.warning("Could not preload offline speech recognition: %s", exc)
 
 
 def _transcribe_windows_sapi(wav_bytes: bytes) -> str:
-    """Offline Windows speech recognition fallback when no API key or faster-whisper is installed."""
+    """Offline Windows speech recognition fallback when no local engine or API key works."""
     if sys.platform != "win32":
         return ""
     import subprocess
@@ -111,7 +126,7 @@ def _transcribe_windows_sapi(wav_bytes: bytes) -> str:
 
 
 def transcribe_wav(wav_bytes: bytes) -> str:
-    """Transcribe 16 kHz mono WAV via faster-whisper -> OpenAI Whisper -> Windows SAPI."""
+    """Transcribe 16 kHz mono WAV via Moonshine -> OpenAI Whisper -> Windows SAPI."""
     with wave.open(io.BytesIO(wav_bytes), "rb") as wav:
         pcm = wav.readframes(wav.getnframes())
     audio = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
@@ -119,34 +134,25 @@ def transcribe_wav(wav_bytes: bytes) -> str:
         log.info("Transcription skipped: recording too short or too quiet (peak %.4f)",
                  float(np.max(np.abs(audio))) if audio.size else 0.0)
         return ""
+    if _vad_session is not None:
+        # Push-to-talk can contain only a key click or background sound.
+        detector = _SpeechDetector()
+        for start in range(0, len(audio) - BLOCK_SAMPLES + 1, BLOCK_SAMPLES):
+            prob = detector.probability(audio[start:start + BLOCK_SAMPLES])
+            if prob is None or prob > .40:
+                break
+        else:
+            log.info("Transcription skipped: speech detector heard no speech")
+            return ""
+
+    # 1. Moonshine v2 Medium, local and offline
     try:
-        model = _load_local_whisper()
-        # Bias spellings only. A complete command as a prompt can be hallucinated on noise.
-        vocabulary = ("YouTube, YT, ChatGPT, GitHub, Google, Gmail, Notepad, Chrome, Downloads."
-                      if not model.model.is_multilingual else None)
         started = time.perf_counter()
-        if _vad_session is not None:
-            # Push-to-talk can contain only a key click or background sound.
-            detector = _SpeechDetector()
-            for start in range(0, len(audio) - BLOCK_SAMPLES + 1, BLOCK_SAMPLES):
-                prob = detector.probability(audio[start:start + BLOCK_SAMPLES])
-                if prob is None or prob > .40:
-                    break
-            else:
-                log.info("Transcription skipped: speech detector heard no speech")
-                return ""
-        segments, _ = model.transcribe(
-            audio, beam_size=1, temperature=0.0, without_timestamps=True,
-            condition_on_previous_text=False, initial_prompt=vocabulary,
-            max_new_tokens=96,  # spoken commands are short; stops runaway repetition
-        )
-        text = "".join(seg.text for seg in segments if seg.no_speech_prob < .6 and seg.avg_logprob > -1.0)
+        text = _transcribe_moonshine(audio)
         log.info("Offline transcription %.0f ms", (time.perf_counter() - started) * 1000)
-        return text.strip()
-    except ImportError:
-        pass
+        return text
     except Exception as exc:
-        log.warning("Local faster-whisper failed, falling back: %s", exc)
+        log.warning("Local Moonshine failed, falling back: %s", exc)
 
     # 2. OpenAI cloud Whisper if OPENAI_API_KEY is configured
     api_key = env("OPENAI_API_KEY")
