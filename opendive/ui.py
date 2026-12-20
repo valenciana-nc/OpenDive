@@ -179,7 +179,7 @@ class FloatingOrb(QWidget):
     def _pill_spec(self, hover: str | None = None) -> dict:
         """The pill's contents: a leading mark, one line of text and an optional bead."""
         action = self._pill_action()
-        bead = action if hover == "bubble" else None
+        bead = action  # always shown, not only while the pointer is over the pill
         if self._attention:
             return {"lead": "amber", "text": "Needs your OK"}
         if self.state == self.THINKING:
@@ -187,13 +187,14 @@ class FloatingOrb(QWidget):
         if self.state == self.LISTENING:
             return {"lead": "bars", "text": "Listening", "bead": bead}
         if self.state == self.SPEAKING:
-            return {"text": "Speaking", "dots": True, "bead": bead}
+            return {"lead": "check" if self._done and self._status_text else None,
+                    "text": self._status_text or "Speaking", "dots": True, "bead": bead}
         if self._status_text:
             return {"lead": "check" if self._done else None, "text": self._status_text, "bead": bead}
         if self.muted:
             return {"lead": "mute", "text": "Muted", "dim": True, "bead": bead}
         if hover == "orb":
-            return {"text": "Click · Hold to talk"}
+            return {"text": "Click · Hold to talk", "bead": bead}
         if self.hands_free:
             return {"lead": "bars", "text": "Listening", "bead": bead}
         return {"text": "OpenDive", "bead": bead}
@@ -227,7 +228,9 @@ class FloatingOrb(QWidget):
 
     def _closed_width(self) -> int:
         # Leave room for the hover bead so the window never resizes under the pointer.
-        pill = self._pill_target(self._pill_spec(), reserve_bead=self.state != self.THINKING)
+        # Also fit the orb-hover hint so it never gets cut off with "…".
+        pill = max(self._pill_target(self._pill_spec(hover), reserve_bead=self.state != self.THINKING)
+                   for hover in (None, "orb"))
         return max(self.W_CLOSED, math.ceil(pill + 2 * self.SIDE_PAD))
 
     def _orb_center(self) -> QPointF:
@@ -500,6 +503,8 @@ class FloatingOrb(QWidget):
             self._spec_key, self._spec_t0 = key, now
         target = self._pill_target(spec)
         self._pill_w = self._pill_w + (target - self._pill_w) * min(1.0, dt * 14) if live else target
+        if abs(target - self._pill_w) < .5:
+            self._pill_w = target  # land exactly, or the text stays one pixel short and shows "…"
 
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -661,7 +666,8 @@ class FloatingOrb(QWidget):
             self._bead(p, QPointF(x + self.BEAD_R, cy), "check", QColor(22, 163, 74))
         x += self._LEAD_W.get(lead, 0.) + (6. if lead else 0.)
         fixed, _ = self._pill_layout(spec, bool(bead))
-        room = max(20., rect.width() - fixed)
+        # +2: the pill is sized to fit the text exactly; without slack, rounding elides it to "…".
+        room = max(20., rect.width() - fixed + 2.)
         text = QFontMetricsF(font).elidedText(spec["text"], Qt.TextElideMode.ElideRight, room)
         text_w = QFontMetricsF(font).horizontalAdvance(text)
         box = QRectF(x, rect.top(), text_w + 1, rect.height())
