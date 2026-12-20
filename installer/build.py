@@ -44,12 +44,19 @@ def prepare_runtime(temp: Path, dest: Path, cache: Path) -> None:
     for path in (runtime / "Scripts", runtime / "Lib/ensurepip", packages / "pip", *packages.glob("pip-*.dist-info")):
         shutil.rmtree(path)
 
-    model = dest / "data/whisper/tiny.en"
-    model.mkdir(parents=True)
-    for name in ("config.json", "model.bin", "tokenizer.json", "vocabulary.txt"):
-        source = cache / "whisper/tiny.en" / name
-        if source.is_file():
-            shutil.copy2(source, model)
+    models = {
+        "moonshine/medium-streaming-en": (
+            "adapter.ort", "cross_kv.ort", "decoder_kv.ort", "encoder.ort", "frontend.model.ort",
+            "frontend.weights.ort", "streaming_config.json", "tokenizer.bin"),
+        "silero-vad": ("silero_vad_v6.onnx",),
+    }
+    for folder, names in models.items():
+        model = dest / "data" / folder
+        model.mkdir(parents=True)
+        for name in names:
+            source = cache / folder / name
+            if source.is_file():
+                shutil.copy2(source, model)
     # setup_voice checks the pinned digests even when using cached model files.
     subprocess.run([python, "-E", "-s", "-B", "-m", "opendive.setup_voice"], cwd=dest, check=True)
 

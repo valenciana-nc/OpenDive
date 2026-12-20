@@ -5,6 +5,7 @@ import base64
 import ctypes
 import io
 import json
+import os
 import sys
 import tempfile
 import threading
@@ -456,7 +457,7 @@ class AgentTests(unittest.TestCase):
 class VoiceTests(unittest.TestCase):
     def test_silence_and_clicks_do_not_trigger_commands(self) -> None:
         quiet = np.zeros((voice.BLOCK_SAMPLES, 1), dtype=np.int16)
-        with patch.object(voice, "_load_local_whisper") as model:
+        with patch.object(voice, "_load_local_moonshine") as model:
             self.assertEqual(voice.transcribe_wav(voice.pcm16_to_wav(quiet.tobytes() * 20)), "")
             model.assert_not_called()
         received, began = MagicMock(), MagicMock()
@@ -467,6 +468,20 @@ class VoiceTests(unittest.TestCase):
         received.assert_not_called()
         began.assert_not_called()
         self.assertFalse(listener._speaking)
+
+    def test_moonshine_transcribes_and_failures_fall_back(self) -> None:
+        speech = (np.sin(np.arange(voice.SAMPLE_RATE) / 8) * 8000).astype(np.int16)
+        wav = voice.pcm16_to_wav(speech.tobytes())
+        with patch.dict(os.environ, {"OPENAI_API_KEY": ""}), patch.object(voice, "_vad_session", None):
+            with patch.object(voice, "_transcribe_moonshine", return_value="Open settings.") as moonshine, \
+                    patch.object(voice, "_transcribe_windows_sapi") as sapi:
+                self.assertEqual(voice.transcribe_wav(wav), "Open settings.")
+                moonshine.assert_called_once()
+                sapi.assert_not_called()
+            with patch.object(voice, "_transcribe_moonshine", side_effect=OSError("moonshine.dll")), \
+                    patch.object(voice, "_transcribe_windows_sapi", return_value="open settings") as sapi:
+                self.assertEqual(voice.transcribe_wav(wav), "open settings")
+                sapi.assert_called_once()
 
     def test_low_volume_speech_ends_after_eight_quiet_frames(self) -> None:
         done = threading.Event()

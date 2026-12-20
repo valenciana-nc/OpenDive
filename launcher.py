@@ -43,18 +43,16 @@ def main() -> None:
             check=True,
         )
 
-    from opendive import env
     from opendive.setup_voice import install
 
-    if not env("OPENDIVE_WHISPER_MODEL"):
-        repaired = install()
-        if changed or repaired or args.setup_only:
-            from opendive import voice
+    repaired = install()
+    if changed or repaired or args.setup_only:
+        from opendive import voice
 
-            voice.warm_up_voice()
-            if voice._vad_session is None or voice._whisper_model is None:
-                raise SystemExit("Could not load the local voice engine. See the error above.")
-            print("Local English speech recognition and voice detection are ready.")
+        voice.warm_up_voice()
+        if voice._vad_session is None or not voice.local_engine_ready():
+            raise SystemExit("Could not load the local voice engine. See the error above.")
+        print("Local English speech recognition and voice detection are ready.")
     if changed:
         marker.write_text(fingerprint, encoding="ascii")
     if not args.setup_only:

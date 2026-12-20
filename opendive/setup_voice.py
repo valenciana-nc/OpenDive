@@ -1,4 +1,4 @@
-"""Fetch and verify the default English speech model for this checkout."""
+"""Fetch and verify the default English speech models for this checkout."""
 from __future__ import annotations
 
 import hashlib
@@ -9,33 +9,41 @@ import requests
 
 from . import ROOT
 
-LOCAL_ENGLISH = ROOT / "data" / "whisper" / "tiny.en"
-
-_BASE = "https://huggingface.co/Systran/faster-whisper-tiny.en/resolve/0d3d19a32d3338f10357c0889762bd8d64bbdeba"
-_FILES = {
-    "config.json": "14b1b421a90349bc551b881461426b561a874049cb9e4c4864f2ca384f6a7cc5",
-    "tokenizer.json": "929c5252409436dce1b38a75d1abbcb5e132d170d8e324e4e04ed915fa2d22df",
-    "vocabulary.txt": "ff77588746d3a2595d32ab5b69ffd7b95ce2441ac57533cb66fc3eb575a115cf",
-    "model.bin": "1a5afae06a4db91c975c9a9d78be5cc110ee4ea022ad57d55492e4550e936b2a",
+# Primary engine: Moonshine v2 Medium (MIT), run by the moonshine-voice package.
+MOONSHINE_ENGLISH = ROOT / "data" / "moonshine" / "medium-streaming-en"
+_MOONSHINE_BASE = "https://download.moonshine.ai/model/medium-streaming-en/quantized_26_11_02"
+_MOONSHINE_FILES = {
+    "adapter.ort": "cbc25da09b781d3c7e4519fe7e7869d47caa6659e73b7d6f3dcc00613a5947af",
+    "cross_kv.ort": "5a93856515ee2ba577ab968f1238a55b84e6d4cc55b005f7d82d618d7b2db0fc",
+    "decoder_kv.ort": "83916c35fe11999ab1034cbc840602268b4f054282d4d7e0376ff2e55dcd4810",
+    "encoder.ort": "29ceb7c83876b44a2c47200f5f864c602e4a91d80fd8a09b17246b5b64f2341d",
+    "frontend.model.ort": "70d3b8de94e3b8e3b81b0fbb019e32a67d3eb40a174292e0db2e3536bdd833ba",
+    "frontend.weights.ort": "627934b415c8db6f275a14e59ff419436b27279e00bbc8ea30a274973dfc6dec",
+    "streaming_config.json": "28e83b7a28e91472692a035e0dae3116422ae43aeb2bef5ed822c44ce89b88af",
+    "tokenizer.bin": "6884b35fd6377d4c4d32336a0bc152f36b64d1e45b6503683cdc238250a8472d",
 }
 
+# Speech detector: Silero VAD v6, the same file faster-whisper 1.2.1 ships, run by onnxruntime.
+VAD_MODEL = ROOT / "data" / "silero-vad" / "silero_vad_v6.onnx"
+_VAD_BASE = "https://raw.githubusercontent.com/SYSTRAN/faster-whisper/65882eee9f5cdbeeb2d877f1131d48cf241b327d/faster_whisper/assets"
+_VAD_FILES = {"silero_vad_v6.onnx": "4cbf549b8326f60f80f2536d9eefeb450a9abe83365a098031c89719f1be17d2"}
 
-def install() -> bool:
-    """Return True when any missing or damaged file was replaced."""
+
+def _install_set(folder: Path, base: str, files: dict[str, str]) -> bool:
     changed = False
-    LOCAL_ENGLISH.mkdir(parents=True, exist_ok=True)
-    for name, expected in _FILES.items():
-        target = LOCAL_ENGLISH / name
+    folder.mkdir(parents=True, exist_ok=True)
+    for name, expected in files.items():
+        target = folder / name
         if target.exists():
             with target.open("rb") as file:
                 if hashlib.file_digest(file, "sha256").hexdigest() == expected:
                     continue
         print(f"Downloading {name}")
-        with NamedTemporaryFile(dir=LOCAL_ENGLISH, delete=False) as tmp:
+        with NamedTemporaryFile(dir=folder, delete=False) as tmp:
             path = Path(tmp.name)
         try:
             digest = hashlib.sha256()
-            with requests.get(f"{_BASE}/{name}", stream=True, timeout=60) as response, path.open("wb") as file:
+            with requests.get(f"{base}/{name}", stream=True, timeout=60) as response, path.open("wb") as file:
                 response.raise_for_status()
                 for chunk in response.iter_content(1024 * 1024):
                     digest.update(chunk)
@@ -49,6 +57,13 @@ def install() -> bool:
     return changed
 
 
+def install() -> bool:
+    """Return True when any missing or damaged file was replaced."""
+    moonshine = _install_set(MOONSHINE_ENGLISH, _MOONSHINE_BASE, _MOONSHINE_FILES)
+    vad = _install_set(VAD_MODEL.parent, _VAD_BASE, _VAD_FILES)
+    return moonshine or vad
+
+
 if __name__ == "__main__":
     install()
-    print("English voice model verified.")
+    print("English voice models verified.")

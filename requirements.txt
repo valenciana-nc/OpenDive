@@ -9,4 +9,5 @@ keyring>=25,<26
 python-dotenv>=1.0,<2
 comtypes>=1.4,<2; sys_platform == "win32"
 pywin32>=306; sys_platform == "win32"
-faster-whisper==1.2.1
+onnxruntime>=1.20,<2
+moonshine-voice==0.1.6

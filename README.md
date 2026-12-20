@@ -28,11 +28,9 @@ OpenDive can act on your desktop. Review [the privacy and safety notes](SECURITY
 
 ## Voice and providers
 
-The installer build verifies the Python 3.12.10 archive from NuGet and the four [Whisper tiny.en model files](https://huggingface.co/Systran/faster-whisper-tiny.en) against pinned SHA-256 checksums. The app uses faster-whisper on the CPU and Silero for speech detection. To repair missing files, quit OpenDive and run the installer again.
+The installer build verifies the Python 3.12.10 archive from NuGet, the eight [Moonshine v2 Medium](https://github.com/moonshine-ai/moonshine) model files and the [Silero](https://github.com/snakers4/silero-vad) speech detection model against pinned SHA-256 checksums. The app transcribes with Moonshine on the CPU. To repair missing files, quit OpenDive and run the installer again.
 
 The default English model recognizes phrases such as “Open my YT”. YouTube Music, Google, Gmail, Google Maps, Google Drive, GitHub and ChatGPT also have local launch shortcuts. More complex requests use your configured provider. OpenDive can also use existing Codex credentials. Model availability depends on your account.
-
-To select a different speech model, set `OPENDIVE_WHISPER_MODEL` in `.env`. Named models such as multilingual `base` may download on first use.
 
 ## Controls
 
@@ -67,7 +65,7 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe main.py
 ```
 
-The desktop app prepares the default speech model in the background. To prepare it ahead of time, run `.\.venv\Scripts\python.exe -m opendive.setup_voice`.
+The desktop app prepares the default speech models in the background. To prepare it ahead of time, run `.\.venv\Scripts\python.exe -m opendive.setup_voice`.
 
 ### Command line and tests
 
