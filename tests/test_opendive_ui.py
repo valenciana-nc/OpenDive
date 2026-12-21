@@ -88,6 +88,54 @@ class OpenDiveUiTests(unittest.TestCase):
             orb.close()
             orb.deleteLater()
 
+    def test_orb_pill_follows_state_and_holds_still_on_hover(self) -> None:
+        orb = FloatingOrb()
+        orb.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+        orb.show()
+        try:
+            self.assertEqual(orb._pill_spec()["text"], "OpenDive")
+            self.assertEqual(orb._pill_spec("orb")["text"], "Click · Hold to talk")
+            width = orb.width()
+            orb._set_hover("bubble")
+            self.assertEqual(orb._pill_spec(orb._hover)["bead"], "play")
+            self.assertEqual(orb.width(), width)
+            orb._set_hover(None)
+
+            orb.set_muted(True)
+            self.assertEqual(orb._pill_spec()["text"], "Muted")
+            self.assertEqual(orb._pill_spec("bubble")["bead"], "unmute")
+            orb.set_muted(False)
+
+            orb.set_state(FloatingOrb.THINKING)
+            orb.set_attention(True)
+            self.assertEqual(orb._pill_spec()["text"], "Needs your OK")
+            orb.set_attention(False)
+            self.assertEqual(orb._pill_spec()["bead"], "stop")
+
+            orb.set_state(FloatingOrb.IDLE)
+            orb.set_status_text("Opened YouTube")
+            orb.flash_done(True)
+            self.assertEqual(orb._pill_spec()["lead"], "check")
+            orb.set_status_text("")
+            self.assertIsNone(orb._pill_spec().get("lead"))
+
+            for state in (FloatingOrb.LISTENING, FloatingOrb.THINKING, FloatingOrb.SPEAKING, FloatingOrb.IDLE):
+                orb.set_state(state)
+                self.assertGreater(orb.grab().toImage().pixelColor(orb._pill_rect().center().toPoint()).alpha(), 200)
+        finally:
+            orb.close()
+            orb.deleteLater()
+
+    def test_muted_orb_is_grey(self) -> None:
+        img = QImage(96, 96, QImage.Format.Format_ARGB32_Premultiplied)
+        img.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(img)
+        paint_orb(painter, img.rect().toRectF(), 1.0, muted=True)
+        painter.end()
+        col = img.pixelColor(22, 60)
+        self.assertGreater(col.alpha(), 200)
+        self.assertLess(max(col.red(), col.green(), col.blue()) - min(col.red(), col.green(), col.blue()), 16)
+
     def test_orb_menu_offers_quit(self) -> None:
         orb = FloatingOrb()
         quits = []
