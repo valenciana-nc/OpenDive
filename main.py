@@ -2,14 +2,16 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
 import logging
+from logging.handlers import RotatingFileHandler
 import sys
 import threading
 import time
 from dataclasses import asdict
 
-from opendive import DEFAULT_MODEL, ROOT, auth, env, env_bool, save_env
+from opendive import DEFAULT_MODEL, ROOT, auth, env, env_bool, env_float, env_int, save_env, user_data_dir
 from opendive.agent import SkydiveAgent
 from opendive.capture import ScreenCapture
 from opendive.client import CodexClient
@@ -87,11 +89,11 @@ def _run_cli(goal: str, *, model: str | None, live_window: str | None = None) ->
 
     agent = SkydiveAgent(
         client=CodexClient(model=model),
-        capture=ScreenCapture(max_edge=int(env("OPENDIVE_MAX_EDGE", "1280"))),
+        capture=ScreenCapture(max_edge=env_int("OPENDIVE_MAX_EDGE", 1280, minimum=320)),
         confirm=approve_live if live_window is not None else _cli_confirm,
         live_window=live_window,
-        max_steps=int(env("OPENDIVE_MAX_STEPS", "25")),
-        timeout_s=float(env("OPENDIVE_TIMEOUT_SEC", "180")),
+        max_steps=env_int("OPENDIVE_MAX_STEPS", 25, minimum=1),
+        timeout_s=env_float("OPENDIVE_TIMEOUT_SEC", 180.0, minimum=5.0),
     )
     try:
         report = agent.run(goal, should_abort=should_abort, on_event=on_event)
@@ -101,13 +103,46 @@ def _run_cli(goal: str, *, model: str | None, live_window: str | None = None) ->
         abort.set()
         return 130
     finally:
+        agent.capture.close()
         if listener is not None:
             listener.stop()
         if pill is not None:
             pill.close()
+            if app is not None:
+                app.processEvents()
+
+
+def _acquire_single_instance_mutex(name: str = "Local\\OpenDive.Desktop.SingleInstance") -> int | None:
+    """Acquire a Windows named mutex so duplicate desktop instances exit cleanly."""
+    if sys.platform != "win32":
+        return None
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
+    kernel32.CreateMutexW.restype = ctypes.c_void_p
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = ctypes.c_bool
+    handle = kernel32.CreateMutexW(None, False, name)
+    if not handle:
+        return None
+    if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+        kernel32.CloseHandle(handle)
+        return 0
+    return int(handle)
+
+
+def _release_single_instance_mutex(handle: int | None) -> None:
+    if handle and sys.platform == "win32":
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_bool
+        kernel32.CloseHandle(ctypes.c_void_p(handle))
 
 
 def _run_desktop(model: str | None, *, live_window: str | None = None) -> int:
+    mutex = _acquire_single_instance_mutex()
+    if mutex == 0:
+        log.info("OpenDive is already running; exiting duplicate instance.")
+        return 0
     enable_dpi_awareness()
     if live_window is None:
         setup_windows_app(ROOT, ICON_PATH)
@@ -117,7 +152,7 @@ def _run_desktop(model: str | None, *, live_window: str | None = None) -> int:
     from opendive.lava import set_orb_color
     from opendive.ui import ComputerUseOverlay, FloatingOrb, GhostCursor, SettingsDialog, StatusPill
 
-    app = QApplication(sys.argv)
+    app = QApplication.instance() or QApplication(sys.argv)
     app.setApplicationName("OpenDive")
     app.setApplicationDisplayName("OpenDive")
     app.setQuitOnLastWindowClosed(False)
@@ -139,15 +174,18 @@ def _run_desktop(model: str | None, *, live_window: str | None = None) -> int:
         sig_toggle_chat = pyqtSignal()
         sig_escape = pyqtSignal()
         sig_speech_done = pyqtSignal()
-        sig_account = pyqtSignal()
         sig_login_result = pyqtSignal(bool, str)
 
         def __init__(self) -> None:
             super().__init__()
             self._abort = threading.Event()
             self._busy = False
+            self._logging_in = False
             self._settings: SettingsDialog | None = None
             self._tray = None
+            self._tray_menu = None
+            self._tray_acct_action = None
+            self._tray_auth_action = None
             self._speaker = Speaker()
             self._speak_replies = env_bool("OPENDIVE_SPEAK_REPLIES", False)
             self._dark = env("OPENDIVE_THEME", "light").lower() == "dark"
@@ -162,11 +200,11 @@ def _run_desktop(model: str | None, *, live_window: str | None = None) -> int:
             self._hide_timer.timeout.connect(self._clear_status)
             self._agent = SkydiveAgent(
                 client=self._client,
-                capture=ScreenCapture(max_edge=int(env("OPENDIVE_MAX_EDGE", "1280"))),
+                capture=ScreenCapture(max_edge=env_int("OPENDIVE_MAX_EDGE", 1280, minimum=320)),
                 confirm=self._confirm,
                 live_window=live_window,
-                max_steps=int(env("OPENDIVE_MAX_STEPS", "25")),
-                timeout_s=float(env("OPENDIVE_TIMEOUT_SEC", "180")),
+                max_steps=env_int("OPENDIVE_MAX_STEPS", 25, minimum=1),
+                timeout_s=env_float("OPENDIVE_TIMEOUT_SEC", 180.0, minimum=5.0),
             )
             self._transcribing = False
             self._voice_serial = 0
@@ -186,9 +224,8 @@ def _run_desktop(model: str | None, *, live_window: str | None = None) -> int:
             self.sig_voice_audio.connect(self._on_voice_wav)
             self.sig_transcript.connect(self._finish_transcription)
             self.sig_toggle_chat.connect(self._orb.toggle_chat)
-            self.sig_escape.connect(self._cancel)
-            self.sig_speech_done.connect(lambda: self._set_state(FloatingOrb.IDLE) if not self._busy and not self._transcribing else None)
-            self.sig_account.connect(self._refresh_account)
+            self.sig_escape.connect(self._on_global_escape)
+            self.sig_speech_done.connect(self._on_speech_done)
             self.sig_login_result.connect(self._on_login_result)
 
             self._orb.settings_requested.connect(self._open_settings)
@@ -208,9 +245,9 @@ def _run_desktop(model: str | None, *, live_window: str | None = None) -> int:
             if screen:
                 g = screen.availableGeometry()
                 self._orb.move(g.center().x() - self._orb.width() // 2, g.top() + 12)
-            self._refresh_account()
             self._orb.show()
             self._setup_tray()
+            self._refresh_account()
             self._setup_hotkeys()
             if env_bool("OPENDIVE_VOICE_LISTEN", False) and self._voice.available():
                 self._set_hands_free(True)
@@ -223,14 +260,34 @@ def _run_desktop(model: str | None, *, live_window: str | None = None) -> int:
         def _refresh_account(self) -> None:
             self._client.reload()
             email = self._account_email()
-            tip = (f"Active: {self._client.provider_summary}"
-                   + (f" ({email})" if email and not self._client._use_api_key else ""))
+            summary = (
+                self._client.provider_summary
+                + (f" ({email})" if email and not self._client._use_api_key else "")
+            )
             connected = bool(email or self._client._use_api_key)
             if self._tray is not None:
-                self._tray.setToolTip(f"OpenDive · {tip}" if connected else "OpenDive")
+                self._tray.setToolTip(f"OpenDive · Active: {summary}" if connected else "OpenDive")
+                self._sync_tray_auth(email)
             if self._settings is not None:
                 self._settings.set_chatgpt_account(email)
-                self._settings.set_provider_summary(tip if connected else "")
+                self._settings.set_provider_summary(summary if connected else "")
+
+        def _sync_tray_auth(self, email: str | None) -> None:
+            if self._tray_acct_action is None or self._tray_auth_action is None:
+                return
+            try:
+                self._tray_auth_action.triggered.disconnect()
+            except TypeError:
+                pass
+            if email:
+                self._tray_acct_action.setText(f"ChatGPT: {email}")
+                self._tray_acct_action.setVisible(True)
+                self._tray_auth_action.setText("Sign out")
+                self._tray_auth_action.triggered.connect(self._sign_out)
+            else:
+                self._tray_acct_action.setVisible(False)
+                self._tray_auth_action.setText("Sign in with ChatGPT")
+                self._tray_auth_action.triggered.connect(self._start_login)
 
         def _open_settings(self) -> None:
             if self._settings is None:
@@ -278,7 +335,10 @@ def _run_desktop(model: str | None, *, live_window: str | None = None) -> int:
             save_env({"OPENDIVE_SPEAK_REPLIES": "1" if on else "0"})
 
         def _use_chatgpt_provider(self) -> None:
-            save_env({"OPENDIVE_USE_API_KEY": "0"})
+            updates = {"OPENDIVE_USE_API_KEY": "0"}
+            if self._client._is_custom_compat() or "/" in self._client.model:
+                updates["OPENDIVE_MODEL"] = DEFAULT_MODEL
+            save_env(updates)
             self._refresh_account()
             self._show_status(f"Switched to {self._client.provider_summary}.")
 
@@ -316,7 +376,11 @@ def _run_desktop(model: str | None, *, live_window: str | None = None) -> int:
             menu.addAction("Show orb", self._show_orb)
             menu.addAction("Quick chat bar", lambda: self._orb.toggle_chat(True))
             menu.addAction("Settings…", self._open_settings)
-            menu.addAction("Sign in with ChatGPT", self._start_login)
+            menu.addSeparator()
+            self._tray_acct_action = menu.addAction("")
+            self._tray_acct_action.setEnabled(False)
+            self._tray_acct_action.setVisible(False)
+            self._tray_auth_action = menu.addAction("Sign in with ChatGPT", self._start_login)
             menu.addSeparator()
             menu.addAction("Quit OpenDive", self.shutdown)
             tray.setContextMenu(menu)
@@ -327,6 +391,7 @@ def _run_desktop(model: str | None, *, live_window: str | None = None) -> int:
             )
             tray.show()
             self._tray = tray
+            self._tray_menu = menu
 
         def _show_orb(self) -> None:
             self._orb.show()
@@ -338,27 +403,47 @@ def _run_desktop(model: str | None, *, live_window: str | None = None) -> int:
                 from pynput import keyboard
                 hotkey = {p.strip().lower() for p in env("OPENDIVE_HOTKEY", "ctrl+shift+space").split("+") if p.strip()}
                 pressed: set[str] = set()
+                hotkey_armed = True
                 aliases = {"ctrl_l": "ctrl", "ctrl_r": "ctrl", "shift_l": "shift", "shift_r": "shift",
                            "alt_l": "alt", "alt_r": "alt", " ": "space"}
 
                 def kname(k):
-                    raw = getattr(k, "char", None) or getattr(k, "name", None)
-                    return aliases.get(raw.lower(), raw.lower()) if isinstance(raw, str) and raw else None
+                    vk = getattr(k, "vk", None)
+                    if isinstance(vk, int):
+                        if 0x41 <= vk <= 0x5A:
+                            return chr(vk).lower()
+                        if 0x30 <= vk <= 0x39:
+                            return chr(vk)
+                        if vk == 0x20:
+                            return "space"
+                    name = getattr(k, "name", None)
+                    if isinstance(name, str) and name:
+                        return aliases.get(name.lower(), name.lower())
+                    raw = getattr(k, "char", None)
+                    if isinstance(raw, str) and raw:
+                        return aliases.get(raw.lower(), raw.lower())
+                    return None
 
                 def on_press(k):
+                    nonlocal hotkey_armed
                     n = kname(k)
                     if n == "esc":
-                        self._abort.set()
+                        if self._busy or self._transcribing or self._orb.state in {FloatingOrb.LISTENING, FloatingOrb.SPEAKING}:
+                            self._abort.set()
                         self.sig_escape.emit()
                     elif n:
                         pressed.add(n)
-                        if hotkey <= pressed:
+                        if hotkey and hotkey <= pressed and hotkey_armed:
+                            hotkey_armed = False
                             self.sig_toggle_chat.emit()
 
                 def on_release(k):
+                    nonlocal hotkey_armed
                     n = kname(k)
                     if n:
                         pressed.discard(n)
+                        if hotkey and not (hotkey <= pressed):
+                            hotkey_armed = True
 
                 self._listener = keyboard.Listener(on_press=on_press, on_release=on_release)
                 self._listener.start()
@@ -498,7 +583,11 @@ def _run_desktop(model: str | None, *, live_window: str | None = None) -> int:
                 elif kind == "cursor_clear":
                     self.sig_cursor_clear.emit()
 
-            report = self._agent.run(goal, should_abort=self._abort.is_set, on_event=on_event)
+            try:
+                report = self._agent.run(goal, should_abort=self._abort.is_set, on_event=on_event)
+            finally:
+                if hasattr(self._agent.capture, "close"):
+                    self._agent.capture.close()
             self.sig_reply.emit(report.reply, report.ok)
 
         def _confirm(self, reason: str, summary: str) -> bool:
@@ -530,22 +619,42 @@ def _run_desktop(model: str | None, *, live_window: str | None = None) -> int:
             if auto_hide_ms > 0 and text:
                 self._hide_timer.start(auto_hide_ms)
 
+        def _on_speech_done(self) -> None:
+            if not self._busy and not self._transcribing:
+                self._voice.set_paused(False)
+                self._set_state(FloatingOrb.IDLE)
+
         def _on_reply(self, text: str, ok: bool) -> None:
             log.info("Request finished in %.0f ms (from end of speech for voice)",
                      (time.perf_counter() - self._goal_t0) * 1000)
             self._busy = False
             self._on_computer_use(False)
             self._cursor.clear()
-            self._voice.set_paused(False)
-            self._set_state(FloatingOrb.IDLE)
+            will_speak = ok and self._speak_replies and not self._orb.muted and not self._abort.is_set()
+            if not will_speak:
+                self._voice.set_paused(False)
+                self._set_state(FloatingOrb.IDLE)
             self._show_status(text, auto_hide_ms=max(3500, min(9000, 2200 + 35 * len(text))))
             self._orb.flash_done(ok and not self._abort.is_set())
-            if ok and self._speak_replies and not self._orb.muted and not self._abort.is_set():
+            if will_speak:
                 self._set_state(FloatingOrb.SPEAKING)
                 self._speaker.speak(text, on_done=self.sig_speech_done.emit)
 
+        def _on_global_escape(self) -> None:
+            # Only cancel when OpenDive is actively doing something; ignore Esc meant for other apps.
+            active = (
+                self._busy
+                or self._transcribing
+                or self._orb.state in {FloatingOrb.LISTENING, FloatingOrb.SPEAKING}
+            )
+            if active:
+                self._cancel()
+            elif self._orb._chat_open:
+                self._orb.toggle_chat(False)
+
         def _cancel(self) -> None:
             self._abort.set()
+            self._client.abort_active()
             self._discard_voice()
             self._speaker.stop()
             self._on_computer_use(False)
@@ -553,12 +662,19 @@ def _run_desktop(model: str | None, *, live_window: str | None = None) -> int:
             self._show_status("Stopped", auto_hide_ms=1400)
 
         def _start_login(self) -> None:
+            if self._logging_in:
+                self._show_status("ChatGPT sign-in is already in progress…", auto_hide_ms=2500)
+                return
+            self._logging_in = True
             self._show_status("Opening browser for ChatGPT sign-in…")
 
             def _do():
                 try:
                     auth.login()
-                    save_env({"OPENDIVE_USE_API_KEY": "0"})
+                    updates = {"OPENDIVE_USE_API_KEY": "0"}
+                    if self._client._is_custom_compat() or "/" in self._client.model:
+                        updates["OPENDIVE_MODEL"] = DEFAULT_MODEL
+                    save_env(updates)
                     email = auth.account_email() or "ChatGPT"
                     self.sig_login_result.emit(True, f"Signed in as {email} — ChatGPT is active.")
                 except Exception as exc:
@@ -568,6 +684,7 @@ def _run_desktop(model: str | None, *, live_window: str | None = None) -> int:
             threading.Thread(target=_do, name="opendive-login", daemon=True).start()
 
         def _on_login_result(self, ok: bool, message: str) -> None:
+            self._logging_in = False
             self._refresh_account()
             self._show_status(message, auto_hide_ms=3500)
             if self._settings is not None:
@@ -579,10 +696,14 @@ def _run_desktop(model: str | None, *, live_window: str | None = None) -> int:
             self._show_status("Signed out of ChatGPT.", auto_hide_ms=3000)
 
         def shutdown(self) -> None:
+            # Set abort before app.exit so any open modal approval dialog exits instead of deadlocking.
+            self._abort.set()
+            self._client.abort_active()
             app.exit(0)
 
         def cleanup(self) -> None:
             self._abort.set()
+            self._client.abort_active()
             self._voice_serial += 1
             self._speaker.stop()
             self._voice.close()
@@ -596,10 +717,38 @@ def _run_desktop(model: str | None, *, live_window: str | None = None) -> int:
             self._orb.hide()
             if self._tray is not None:
                 self._tray.hide()
+            nonlocal mutex
+            _release_single_instance_mutex(mutex)
+            mutex = None
 
     controller = DesktopController()
     app.aboutToQuit.connect(controller.cleanup)
-    return app.exec()
+    try:
+        return app.exec()
+    finally:
+        _release_single_instance_mutex(mutex)
+        mutex = None
+
+
+def _configure_logging() -> None:
+    root_logger = logging.getLogger()
+    if root_logger.handlers:
+        return
+    handlers: list[logging.Handler] = [logging.StreamHandler()]
+    for log_dir in (ROOT / "logs", user_data_dir() / "logs"):
+        try:
+            log_dir.mkdir(parents=True, exist_ok=True)
+            handlers.append(
+                RotatingFileHandler(log_dir / "opendive.log", maxBytes=2_000_000, backupCount=3, encoding="utf-8")
+            )
+            break
+        except OSError:
+            continue
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        handlers=handlers,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -613,15 +762,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--background", action="store_true", help=argparse.SUPPRESS)  # kept for old shortcuts
     args = parser.parse_args(argv)
 
-    handlers: list[logging.Handler] = [logging.StreamHandler()]
-    try:
-        log_dir = ROOT / "logs"
-        log_dir.mkdir(exist_ok=True)
-        handlers.append(logging.FileHandler(log_dir / "opendive.log", encoding="utf-8"))
-    except OSError:
-        pass
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-                        handlers=handlers)
+    _configure_logging()
     if args.logout:
         auth.sign_out()
         print("Signed out.")

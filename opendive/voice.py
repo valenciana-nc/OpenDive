@@ -14,11 +14,45 @@ import numpy as np
 import requests
 
 from . import env, setup_voice
+from .client import OPENAI_BASE
 
 log = logging.getLogger("opendive.voice")
 
 SAMPLE_RATE = 16000
 BLOCK_SAMPLES = 512  # 32ms frames at 16 kHz
+MAX_PTT_FRAMES = 60 * SAMPLE_RATE // BLOCK_SAMPLES
+
+
+def _openai_api_key() -> str:
+    """Return OPENAI_API_KEY only when targeting OpenAI (never leak third-party provider keys)."""
+    key = env("OPENAI_API_KEY")
+    if not key:
+        return ""
+    base = env("OPENDIVE_API_BASE_URL").rstrip("/")
+    if base and base != OPENAI_BASE:
+        return ""
+    return key
+
+
+def _decode_pcm_float32(frames: bytes, sampwidth: int, channels: int) -> np.ndarray:
+    if not frames:
+        return np.zeros(0, dtype=np.float32)
+    if sampwidth == 1:
+        arr = (np.frombuffer(frames, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
+    elif sampwidth == 2:
+        arr = np.frombuffer(frames, dtype="<i2").astype(np.float32) / 32768.0
+    elif sampwidth == 3:
+        raw = np.frombuffer(frames, dtype=np.uint8).reshape(-1, 3)
+        padded = np.zeros((raw.shape[0], 4), dtype=np.uint8)
+        padded[:, 1:4] = raw
+        arr = (padded.view("<i4").ravel() >> 8).astype(np.float32) / 8388608.0
+    elif sampwidth == 4:
+        arr = np.frombuffer(frames, dtype="<i4").astype(np.float32) / 2147483648.0
+    else:
+        raise ValueError(f"Unsupported WAV sample width: {sampwidth} bytes")
+    if channels > 1:
+        arr = arr.reshape(-1, channels).mean(axis=1)
+    return arr
 
 try:
     import sounddevice as sd
@@ -128,8 +162,11 @@ def _transcribe_windows_sapi(wav_bytes: bytes) -> str:
 def transcribe_wav(wav_bytes: bytes) -> str:
     """Transcribe 16 kHz mono WAV via Moonshine -> OpenAI Whisper -> Windows SAPI."""
     with wave.open(io.BytesIO(wav_bytes), "rb") as wav:
+        channels, sampwidth, rate = wav.getnchannels(), wav.getsampwidth(), wav.getframerate()
         pcm = wav.readframes(wav.getnframes())
-    audio = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
+    if rate != SAMPLE_RATE:
+        log.warning("Unexpected WAV sample rate %d Hz (expected %d Hz)", rate, SAMPLE_RATE)
+    audio = _decode_pcm_float32(pcm, sampwidth, channels)
     if audio.size < SAMPLE_RATE // 10 or np.max(np.abs(audio)) < .003:
         log.info("Transcription skipped: recording too short or too quiet (peak %.4f)",
                  float(np.max(np.abs(audio))) if audio.size else 0.0)
@@ -154,19 +191,22 @@ def transcribe_wav(wav_bytes: bytes) -> str:
     except Exception as exc:
         log.warning("Local Moonshine failed, falling back: %s", exc)
 
-    # 2. OpenAI cloud Whisper if OPENAI_API_KEY is configured
-    api_key = env("OPENAI_API_KEY")
+    # 2. OpenAI cloud Whisper only when an OpenAI key (not a third-party base URL) is configured
+    api_key = _openai_api_key()
     if api_key:
-        resp = requests.post(
-            "https://api.openai.com/v1/audio/transcriptions",
-            headers={"Authorization": f"Bearer {api_key}"},
-            files={"file": ("speech.wav", wav_bytes, "audio/wav")},
-            data={"model": env("OPENDIVE_STT_MODEL", "whisper-1"), "response_format": "text"},
-            timeout=30,
-        )
-        if resp.status_code == 200:
-            return (resp.text or "").strip()
-        raise RuntimeError(f"OpenAI transcription failed (HTTP {resp.status_code}).")
+        try:
+            resp = requests.post(
+                "https://api.openai.com/v1/audio/transcriptions",
+                headers={"Authorization": f"Bearer {api_key}"},
+                files={"file": ("speech.wav", wav_bytes, "audio/wav")},
+                data={"model": env("OPENDIVE_STT_MODEL", "whisper-1"), "response_format": "text"},
+                timeout=30,
+            )
+            if resp.status_code == 200:
+                return (resp.text or "").strip()
+            log.warning("OpenAI transcription failed (HTTP %d), falling back to Windows speech.", resp.status_code)
+        except Exception as exc:
+            log.warning("OpenAI transcription error, falling back to Windows speech: %s", exc)
 
     # 3. Native Windows SAPI offline dictation (zero API key required)
     text = _transcribe_windows_sapi(wav_bytes)
@@ -338,7 +378,8 @@ class VoiceListener:
         started_speech = False
         with self._lock:
             if self._ptt_active:
-                self._ptt_buf.append(raw)
+                if len(self._ptt_buf) < MAX_PTT_FRAMES:
+                    self._ptt_buf.append(raw)
                 return
             if not self._hands_free or self._paused:
                 return
@@ -388,9 +429,9 @@ class Speaker:
     """Instant barge-in TTS: OpenAI TTS if OPENAI_API_KEY is set, else native Windows SAPI."""
 
     def __init__(self) -> None:
-        self._stop = threading.Event()
         self._lock = threading.Lock()
-        self._voice = None
+        self._stop = threading.Event()
+        self._gen = 0
 
     def speak(self, text: str, *, on_done: Callable[[], None] | None = None) -> None:
         msg = " ".join((text or "").split())
@@ -398,40 +439,50 @@ class Speaker:
             if on_done:
                 on_done()
             return
-        self.stop()
-        self._stop.clear()
-        threading.Thread(target=self._run, args=(msg, on_done), name="opendive-tts", daemon=True).start()
-
-    def stop(self) -> None:
-        self._stop.set()
+        with self._lock:
+            self._gen += 1
+            gen = self._gen
+            self._stop.set()
+            stop_ev = threading.Event()
+            self._stop = stop_ev
         if sd is not None:
             try:
                 sd.stop()
             except Exception:
                 pass
+        threading.Thread(target=self._run, args=(gen, stop_ev, msg, on_done), name="opendive-tts", daemon=True).start()
+
+    def stop(self) -> None:
         with self._lock:
-            voice = self._voice
-        if voice is not None:
+            self._gen += 1
+            self._stop.set()
+        if sd is not None:
             try:
-                voice.Speak("", 3)  # SVSFlagsAsync | SVSFPurgeBeforeSpeak
+                sd.stop()
             except Exception:
                 pass
 
-    def _run(self, text: str, on_done: Callable[[], None] | None) -> None:
+    def _run(self, gen: int, stop_ev: threading.Event, text: str, on_done: Callable[[], None] | None) -> None:
         try:
-            api_key = env("OPENAI_API_KEY")
+            api_key = _openai_api_key()
             if api_key and sd is not None:
                 try:
-                    self._speak_openai(text, api_key)
+                    self._speak_openai(text, api_key, stop_ev)
                     return
                 except Exception as exc:
+                    if stop_ev.is_set():
+                        return
                     log.warning("OpenAI TTS failed, falling back to Windows voice: %s", exc)
-            self._speak_sapi(text)
+            if not stop_ev.is_set():
+                self._speak_sapi(text, stop_ev)
         finally:
             if on_done:
-                on_done()
+                with self._lock:
+                    current = self._gen == gen
+                if current:
+                    on_done()
 
-    def _speak_openai(self, text: str, api_key: str) -> None:
+    def _speak_openai(self, text: str, api_key: str, stop_ev: threading.Event) -> None:
         resp = requests.post(
             "https://api.openai.com/v1/audio/speech",
             headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
@@ -443,25 +494,27 @@ class Speaker:
             },
             timeout=30,
         )
-        if resp.status_code != 200 or self._stop.is_set():
+        if stop_ev.is_set():
             return
+        if resp.status_code != 200:
+            raise RuntimeError(f"OpenAI TTS failed (HTTP {resp.status_code}).")
         with wave.open(io.BytesIO(resp.content), "rb") as wav:
             rate, ch, sw = wav.getframerate(), wav.getnchannels(), wav.getsampwidth()
             frames = wav.readframes(wav.getnframes())
-        dtype = {1: np.int8, 2: np.int16, 4: np.int32}[sw]
-        arr = np.frombuffer(frames, dtype=dtype).astype(np.float32) / float(2 ** (8 * sw - 1))
-        if ch > 1:
-            arr = arr.reshape(-1, ch).mean(axis=1)
-        if self._stop.is_set() or arr.size == 0:
+        arr = _decode_pcm_float32(frames, sw, ch)
+        if stop_ev.is_set() or arr.size == 0:
             return
         sd.play(arr, rate)
         end = time.monotonic() + len(arr) / rate + 0.3
-        while time.monotonic() < end and not self._stop.is_set():
+        while time.monotonic() < end and not stop_ev.is_set():
             time.sleep(0.05)
-        if self._stop.is_set():
-            sd.stop()
+        if stop_ev.is_set():
+            try:
+                sd.stop()
+            except Exception:
+                pass
 
-    def _speak_sapi(self, text: str) -> None:
+    def _speak_sapi(self, text: str, stop_ev: threading.Event) -> None:
         if sys.platform != "win32":
             return
         try:
@@ -471,14 +524,17 @@ class Speaker:
             comtypes.CoInitialize()
             try:
                 voice = comtypes.client.CreateObject("SAPI.SpVoice")
-                with self._lock:
-                    self._voice = voice
-                if not self._stop.is_set():
-                    voice.Speak(text, 3)  # async + purge
-                    voice.WaitUntilDone(30_000)
+                if not stop_ev.is_set():
+                    voice.Speak(text, 3)  # SVSFlagsAsync | SVSFPurgeBeforeSpeak
+                    deadline = time.monotonic() + 30.0
+                    while time.monotonic() < deadline:
+                        if stop_ev.is_set():
+                            # Purge on the owning STA thread to avoid cross-thread COM violations.
+                            voice.Speak("", 3)
+                            break
+                        if voice.WaitUntilDone(40):
+                            break
             finally:
-                with self._lock:
-                    self._voice = None
                 comtypes.CoUninitialize()
         except Exception as exc:
             log.debug("Windows SAPI TTS unavailable: %s", exc)

@@ -20,7 +20,8 @@ def prepare_runtime(temp: Path, dest: Path, cache: Path) -> None:
     archive = cache / "python-3.12.10/python.zip"
     if not archive.is_file():
         archive = temp / "python.zip"
-        urllib.request.urlretrieve(PYTHON_URL, archive)
+        with urllib.request.urlopen(PYTHON_URL, timeout=60) as resp, archive.open("wb") as out:
+            shutil.copyfileobj(resp, out)
     if hashlib.sha256(archive.read_bytes()).hexdigest() != PYTHON_SHA:
         raise ValueError("Python checksum mismatch")
     with zipfile.ZipFile(archive) as package:
@@ -42,7 +43,8 @@ def prepare_runtime(temp: Path, dest: Path, cache: Path) -> None:
             shutil.copy2(dll, runtime)
     # Generated console scripts embed absolute build paths. Keep wheel license metadata.
     for path in (runtime / "Scripts", runtime / "Lib/ensurepip", packages / "pip", *packages.glob("pip-*.dist-info")):
-        shutil.rmtree(path)
+        if path.exists():
+            shutil.rmtree(path)
 
     models = {
         "moonshine/medium-streaming-en": (

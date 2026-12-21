@@ -62,6 +62,24 @@ def quick_launch(goal: str) -> tuple[str, str] | None:
 _SITES_COMPACT = {key.replace(" ", ""): value for key, value in _SITES.items()}
 
 
+def _coord(val: Any, default: float = -1.0) -> float:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _int_val(val: Any, default: int) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
 def _action_caption(action: dict) -> str:
     """Fallback live action caption for the OpenDive bubble when 'say' is omitted."""
     label = (action.get("label") or "").strip()
@@ -150,7 +168,14 @@ class SkydiveAgent:
             for step in range(self.max_steps):
                 check_cancel()
                 steps = step + 1
-                frame, title = self.capture.grab(), self.driver.foreground_title()
+                active_hwnd = self.driver.foreground_hwnd()
+                capture_point = (
+                    self.driver.window_center(active_hwnd)
+                    if active_hwnd and hasattr(self.driver, "window_center")
+                    else None
+                )
+                frame = self.capture.grab(capture_point) if capture_point is not None else self.capture.grab()
+                title = self.driver.foreground_title()
                 emit("thinking", "Thinking…" if steps == 1 else "Checking screen…")
                 dec = self.client.decide(
                     goal, frame.jpeg, window_title=title, history=list(history), note=note, should_abort=abort,
@@ -163,7 +188,13 @@ class SkydiveAgent:
                     note = "Returned act with empty actions; act or return done/answer."
                     continue
 
-                sig = tuple((a.get("kind"), a.get("x"), a.get("y"), a.get("text"), tuple(a.get("keys") or ())) for a in actions)
+                sig = tuple(
+                    (
+                        a.get("kind"), a.get("x"), a.get("y"), a.get("x2"), a.get("y2"),
+                        a.get("text"), tuple(a.get("keys") or ()), a.get("amount"), a.get("clear_first"),
+                    )
+                    for a in actions
+                )
                 if sig == last_sig and last_probe is not None and frame_diff(last_probe, frame.probe) < 0.015:
                     stalled += 1
                     if stalled >= 2:
@@ -185,15 +216,45 @@ class SkydiveAgent:
                 emit("status", say or _action_caption(actions[0]))
 
                 opened, expected_cursor, before_hwnd = False, None, self.driver.foreground_hwnd()
-                for action in actions:
+                current_hwnd = before_hwnd
+                executed_labels: list[str] = []
+                for idx, action in enumerate(actions):
                     check_cancel(expected_cursor)
-                    expected_cursor, did_open = self._exec_one(action, frame, before_hwnd, emit, abort)
-                    opened = opened or did_open
-                    total_actions += 1
+                    if idx > 0:
+                        live_hwnd = self.driver.foreground_hwnd()
+                        if live_hwnd and live_hwnd != before_hwnd:
+                            live_title = self.driver.foreground_title()
+                            mid_reason = safety.check_action(action, live_title)
+                            if mid_reason:
+                                summary = action.get("label") or action.get("kind", "")
+                                if self.confirm is None or not self.confirm(mid_reason, summary):
+                                    return RunReport(False, "ask", f"Confirmation required: {mid_reason}", steps, total_actions, time.monotonic() - started)
+                                check_cancel()
+                            current_hwnd = live_hwnd
+                    new_cursor, did_open, did_exec = self._exec_one(action, frame, current_hwnd, emit, abort)
+                    if new_cursor is not None:
+                        expected_cursor = new_cursor
+                    if did_open:
+                        opened = True
+                        expected_cursor = None
+                    if did_exec:
+                        total_actions += 1
+                        executed_labels.append(action.get("label") or action.get("kind", ""))
+                    if action.get("kind") in {"click", "double_click", "right_click", "drag", "open"}:
+                        updated_hwnd = self.driver.foreground_hwnd()
+                        if updated_hwnd:
+                            current_hwnd = updated_hwnd
 
                 last_sig, last_probe = sig, frame.probe
-                note = "Executed: " + ", ".join(a.get("label") or a.get("kind", "") for a in actions)
-                self._wait_for_settle(frame.probe, before_hwnd, opened=opened, deadline=deadline, check_cancel=check_cancel)
+                note = (
+                    "Executed: " + ", ".join(executed_labels)
+                    if executed_labels
+                    else "Skipped invalid actions with missing coordinates."
+                )
+                self._wait_for_settle(
+                    frame.probe, before_hwnd, opened=opened, deadline=deadline,
+                    check_cancel=check_cancel, expected_cursor=expected_cursor, capture_point=capture_point,
+                )
 
             return RunReport(False, "stopped", "Reached maximum steps before finishing.", steps, total_actions, time.monotonic() - started)
         except CancelledError as exc:
@@ -210,15 +271,17 @@ class SkydiveAgent:
 
     def _exec_one(
         self, action: dict[str, Any], frame: Frame, target_hwnd: int, emit: EventFn, abort: Callable[[], bool],
-    ) -> tuple[tuple[int, int] | None, bool]:
+    ) -> tuple[tuple[int, int] | None, bool, bool]:
         kind = action.get("kind", "")
-        xn, yn = float(action.get("x", -1)), float(action.get("y", -1))
+        xn, yn = _coord(action.get("x"), -1.0), _coord(action.get("y"), -1.0)
         pos = frame.to_screen(xn, yn) if xn >= 0 and yn >= 0 else None
         if pos is not None:
             emit("cursor", pos)
 
-        if kind in {"click", "double_click", "right_click"} and pos is not None:
-            return self.driver.click(*pos, button="right" if kind == "right_click" else "left", clicks=2 if kind == "double_click" else 1), False
+        if kind in {"click", "double_click", "right_click"}:
+            if pos is None:
+                return None, False, False
+            return self.driver.click(*pos, button="right" if kind == "right_click" else "left", clicks=2 if kind == "double_click" else 1), False, True
         if kind == "type":
             cursor = self.driver.click(*pos) if pos is not None else None
             if pos is not None:
@@ -229,39 +292,52 @@ class SkydiveAgent:
                 self.driver.press_keys(["ctrl", "a"])
                 time.sleep(0.02)
             self.driver.type_text(str(action.get("text") or ""))
-            return cursor, False
+            return cursor, False, True
         if kind == "key":
             keys = [str(k) for k in (action.get("keys") or ()) if k]
             if keys:
                 if target_hwnd and hasattr(self.driver, "focus_hwnd"):
                     self.driver.focus_hwnd(target_hwnd)
                 self.driver.press_keys(keys)
-            return None, False
+                return None, False, True
+            return None, False, False
         if kind == "scroll":
-            return self.driver.scroll(*(pos or self.driver.cursor_pos()), int(action.get("amount") or 360)), False
-        if kind == "drag" and pos is not None:
-            dst = frame.to_screen(float(action.get("x2", xn)), float(action.get("y2", yn)))
+            amount = _int_val(action.get("amount"), 360)
+            if amount == 0:
+                return None, False, False
+            return self.driver.scroll(*(pos or self.driver.cursor_pos()), amount), False, True
+        if kind == "drag":
+            x2n, y2n = _coord(action.get("x2"), -1.0), _coord(action.get("y2"), -1.0)
+            if pos is None or x2n < 0 or y2n < 0:
+                return None, False, False
+            dst = frame.to_screen(x2n, y2n)
             emit("cursor", dst)
-            return self.driver.drag(*pos, *dst, should_abort=abort), False
+            return self.driver.drag(*pos, *dst, should_abort=abort), False, True
         if kind == "open":
             self.driver.launch(str(action.get("text") or ""))
-            return None, True
+            return None, True, True
         if kind == "wait":
-            end = time.monotonic() + max(50, min(3000, int(action.get("amount") or 300))) / 1000.0
+            wait_ms = max(50, min(3000, _int_val(action.get("amount"), 300)))
+            end = time.monotonic() + wait_ms / 1000.0
             while time.monotonic() < end:
                 if abort():
                     raise CancelledError("Stopped by user.")
                 time.sleep(min(0.04, max(0.0, end - time.monotonic())))
-        return None, False
+            return None, False, True
+        return None, False, False
 
-    def _wait_for_settle(self, before_probe, before_hwnd: int, *, opened: bool, deadline: float, check_cancel) -> None:
+    def _wait_for_settle(
+        self, before_probe, before_hwnd: int, *, opened: bool, deadline: float, check_cancel,
+        expected_cursor: tuple[int, int] | None = None, capture_point: tuple[int, int] | None = None,
+    ) -> None:
         max_wait, min_wait = (1.4, 0.25) if opened else (0.32, 0.06)
         start, prev, changed = time.monotonic(), before_probe, False
         end = min(deadline, start + max_wait)
         while time.monotonic() < end:
-            check_cancel()
-            time.sleep(0.04)
-            cur, elapsed = self.capture.grab_probe(), time.monotonic() - start
+            check_cancel(expected_cursor)
+            time.sleep(min(0.04, max(0.0, end - time.monotonic())))
+            cur = self.capture.grab_probe(capture_point) if capture_point is not None else self.capture.grab_probe()
+            elapsed = time.monotonic() - start
             if opened and self.driver.foreground_hwnd() != before_hwnd and elapsed >= min_wait:
                 return
             if frame_diff(before_probe, cur) > 0.015:

@@ -60,6 +60,7 @@ class SettingsDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self._dark = bool(dark)
+        self._login_pending = False
         self.setWindowTitle("OpenDive settings")
         self.setFixedWidth(520)
 
@@ -283,15 +284,17 @@ class SettingsDialog(QDialog):
 
     def set_chatgpt_account(self, email: str | None) -> None:
         signed_in = bool(email)
-        self._cg_status.setStyleSheet(f"color: {self._status_color('ok' if signed_in else 'muted')}; font-size: 9pt;")
-        self._cg_status.setText(f"✓ Signed in as {email}" if signed_in else "")
-        self._cg_status.setVisible(signed_in)
-        self._cg_login_btn.setText("Re-authenticate" if signed_in else "Sign in with ChatGPT")
-        self._cg_login_btn.setEnabled(True)
+        if not self._login_pending:
+            self._cg_status.setStyleSheet(f"color: {self._status_color('ok' if signed_in else 'muted')}; font-size: 9pt;")
+            self._cg_status.setText(f"✓ Signed in as {email}" if signed_in else "")
+            self._cg_status.setVisible(signed_in)
+            self._cg_login_btn.setText("Re-authenticate" if signed_in else "Sign in with ChatGPT")
+            self._cg_login_btn.setEnabled(True)
         self._cg_use_btn.setVisible(signed_in)
         self._cg_logout_btn.setVisible(signed_in)
 
     def on_login_result(self, ok: bool, message: str, email: str | None = None) -> None:
+        self._login_pending = False
         self._cg_login_btn.setEnabled(True)
         self._cg_status.show()
         if ok:
@@ -305,6 +308,7 @@ class SettingsDialog(QDialog):
             self._cg_status.setText(message)
 
     def _on_chatgpt_login(self) -> None:
+        self._login_pending = True
         self._cg_status.show()
         self._cg_login_btn.setEnabled(False)
         self._cg_status.setStyleSheet(f"color: {self._status_color('accent')}; font-size: 9pt;")
@@ -324,6 +328,14 @@ class SettingsDialog(QDialog):
         model = self._model_input.text().strip() or DEFAULT_MODEL
         if not key:
             self._api_msg.setText("Enter an API key first.")
+            self._api_msg.show()
+            return
+        if not key.isascii() or any(ord(ch) < 32 or ord(ch) == 127 for ch in key):
+            self._api_msg.setText("API key must contain only standard ASCII characters.")
+            self._api_msg.show()
+            return
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in model):
+            self._api_msg.setText("Model name contains invalid control characters.")
             self._api_msg.show()
             return
         err = validate_base_url(base)

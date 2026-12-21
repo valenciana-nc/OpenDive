@@ -39,6 +39,33 @@ class LiveRun:
         return RunReport(kind in {"done", "answer"}, kind, reply, self.steps, self.actions,
                          time.monotonic() - self.started)
 
+    def _wait_input_release(self, timeout_s: float = 1.5) -> None:
+        """Let the user release mouse/modifier keys used to focus the window or click a dialog."""
+        end = time.monotonic() + timeout_s
+        while time.monotonic() < end:
+            if self.abort():
+                raise CancelledError("Stopped by user.")
+            try:
+                check_input()
+                return
+            except CancelledError as exc:
+                if "Escape" in str(exc):
+                    raise
+                time.sleep(0.02)
+
+    def _wait_for_target_focus(self, timeout_s: float) -> None:
+        end = time.monotonic() + timeout_s
+        while not self.target.active():
+            if self.abort():
+                raise CancelledError("Stopped by user.")
+            if time.monotonic() - self.started >= self.agent.timeout_s:
+                raise TimeoutError("Task reached its time budget.")
+            if time.monotonic() >= end:
+                raise ScopeError("The approved window did not receive focus.")
+            time.sleep(0.02)
+        self._wait_input_release()
+        self.cursor = self.agent.driver.cursor_pos()
+
     def run(self):
         try:
             self.check()
@@ -56,13 +83,7 @@ class LiveRun:
                 return self.report("ask", "Live capture was not approved.")
             self.emit("computer_use", True)
             self.emit("status", "Focus the approved test window now.")
-            end = time.monotonic() + 10
-            while not self.target.active():
-                self.check()
-                if time.monotonic() >= end:
-                    raise ScopeError("The approved window did not receive focus.")
-                time.sleep(0.02)
-            self.cursor = self.agent.driver.cursor_pos()
+            self._wait_for_target_focus(10.0)
             self.target.check()
             with ExitStack() as cleanup:
                 cleanup.callback(session.close)
@@ -124,9 +145,15 @@ class LiveRun:
             reason = safety.check_batch([action], self.target.title)
             if reason:
                 allowed = self.agent.confirm and feed.confirm(self.agent.confirm, reason, action["label"])
-                self.check()
                 if not allowed:
+                    if self.abort():
+                        raise CancelledError("Stopped by user.")
                     return self.report("ask", "Confirmation required. No action taken.")
+                # Confirmation dialogs steal focus and require mouse/key input; re-sync before resuming.
+                if not self.target.active() and hasattr(self.agent.driver, "focus_hwnd"):
+                    self.agent.driver.focus_hwnd(self.target.hwnd)
+                self._wait_for_target_focus(2.0)
+                self.check()
             self.emit("status", "Live capture - verifying input.")
             point = self.target.point(action["x"], action["y"]) if action["kind"] == "click" else None
             if not self.current(feed, sample, point):

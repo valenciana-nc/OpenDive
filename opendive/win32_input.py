@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ctypes
+import logging
 import os
 import shlex
 import subprocess
@@ -11,6 +12,8 @@ import webbrowser
 from ctypes import wintypes
 from pathlib import Path
 from urllib.parse import urlsplit
+
+log = logging.getLogger("opendive.win32")
 
 _INPUT_MOUSE = 0
 _INPUT_KEYBOARD = 1
@@ -22,22 +25,40 @@ _MOUSEEVENTF_RIGHTUP = 0x0010
 _MOUSEEVENTF_WHEEL = 0x0800
 _MOUSEEVENTF_VIRTUALDESK = 0x4000
 _MOUSEEVENTF_ABSOLUTE = 0x8000
+_KEYEVENTF_EXTENDEDKEY = 0x0001
 _KEYEVENTF_KEYUP = 0x0002
 _KEYEVENTF_UNICODE = 0x0004
 _WHEEL_DELTA = 120
+_GWL_EXSTYLE = -20
+_WS_EX_TOOLWINDOW = 0x00000080
+_DWMWA_CLOAKED = 14
 
 _SHELL_META = frozenset("&|<>^`\r\n")
 _WEB_SCHEMES = frozenset({"http", "https"})
 
 VK_MAP: dict[str, int] = {
-    "backspace": 0x08, "tab": 0x09, "enter": 0x0D, "return": 0x0D, "shift": 0x10,
-    "ctrl": 0x11, "control": 0x11, "alt": 0x12, "pause": 0x13, "capslock": 0x14,
-    "esc": 0x1B, "escape": 0x1B, "space": 0x20, "pageup": 0x21, "pagedown": 0x22,
+    "backspace": 0x08, "bs": 0x08, "tab": 0x09, "enter": 0x0D, "return": 0x0D,
+    "shift": 0x10, "shift_l": 0x10, "shift_r": 0x10,
+    "ctrl": 0x11, "control": 0x11, "ctrl_l": 0x11, "ctrl_r": 0x11,
+    "alt": 0x12, "alt_l": 0x12, "alt_r": 0x12,
+    "pause": 0x13, "capslock": 0x14,
+    "esc": 0x1B, "escape": 0x1B, "space": 0x20,
+    "pageup": 0x21, "pgup": 0x21, "pagedown": 0x22, "pgdn": 0x22,
     "end": 0x23, "home": 0x24, "left": 0x25, "up": 0x26, "right": 0x27, "down": 0x28,
-    "printscreen": 0x2C, "insert": 0x2D, "delete": 0x2E, "del": 0x2E,
-    "win": 0x5B, "meta": 0x5B, "super": 0x5B, "cmd": 0x5B, "apps": 0x5D,
-    **{f"f{i}": 0x6F + i for i in range(1, 13)},
+    "printscreen": 0x2C, "prtsc": 0x2C, "print": 0x2C, "insert": 0x2D, "ins": 0x2D,
+    "delete": 0x2E, "del": 0x2E,
+    "win": 0x5B, "meta": 0x5B, "super": 0x5B, "cmd": 0x5B, "rwin": 0x5C, "apps": 0x5D, "menu": 0x5D,
+    "volumemute": 0xAD, "volumedown": 0xAE, "volumeup": 0xAF, "mediaplaypause": 0xB3,
+    "semicolon": 0xBA, "plus": 0xBB, "equal": 0xBB, "equals": 0xBB, "comma": 0xBC,
+    "minus": 0xBD, "period": 0xBE, "dot": 0xBE, "slash": 0xBF, "backtick": 0xC0, "grave": 0xC0,
+    "bracketleft": 0xDB, "backslash": 0xDC, "bracketright": 0xDD, "quote": 0xDE, "apostrophe": 0xDE,
+    **{f"f{i}": 0x6F + i for i in range(1, 25)},
 }
+
+_EXTENDED_VKS = frozenset({
+    0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28,
+    0x2C, 0x2D, 0x2E, 0x5B, 0x5C, 0x5D,
+})
 
 _ULONG_PTR = ctypes.c_uint64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_uint32
 
@@ -106,11 +127,69 @@ def exclude_from_capture(widget) -> bool:
         return False
 
 
-def _send(*events: _INPUT) -> None:
-    if sys.platform != "win32" or not events:
+_win32_configured = False
+
+
+def _configure_win32() -> None:
+    global _win32_configured
+    if _win32_configured or sys.platform != "win32":
         return
+    u32 = ctypes.windll.user32
+    u32.SendInput.argtypes = [wintypes.UINT, wintypes.LPVOID, ctypes.c_int]
+    u32.SendInput.restype = wintypes.UINT
+    u32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+    u32.GetCursorPos.restype = wintypes.BOOL
+    u32.GetForegroundWindow.argtypes = []
+    u32.GetForegroundWindow.restype = wintypes.HWND
+    u32.GetTopWindow.argtypes = [wintypes.HWND]
+    u32.GetTopWindow.restype = wintypes.HWND
+    u32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+    u32.GetWindow.restype = wintypes.HWND
+    u32.IsWindowVisible.argtypes = [wintypes.HWND]
+    u32.IsWindowVisible.restype = wintypes.BOOL
+    u32.IsIconic.argtypes = [wintypes.HWND]
+    u32.IsIconic.restype = wintypes.BOOL
+    u32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+    u32.GetWindowLongW.restype = wintypes.LONG
+    u32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    u32.GetWindowRect.restype = wintypes.BOOL
+    u32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    u32.GetWindowTextW.restype = ctypes.c_int
+    u32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    u32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    u32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+    u32.AttachThreadInput.restype = wintypes.BOOL
+    u32.BringWindowToTop.argtypes = [wintypes.HWND]
+    u32.BringWindowToTop.restype = wintypes.BOOL
+    u32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    u32.SetForegroundWindow.restype = wintypes.BOOL
+    u32.VkKeyScanW.argtypes = [wintypes.WCHAR]
+    u32.VkKeyScanW.restype = wintypes.SHORT
+    try:
+        dwm = ctypes.windll.dwmapi
+        dwm.DwmGetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD]
+        dwm.DwmGetWindowAttribute.restype = wintypes.LONG
+        dwm.DwmSetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD]
+        dwm.DwmSetWindowAttribute.restype = wintypes.LONG
+    except Exception:
+        pass
+    try:
+        ctypes.windll.shell32.SHChangeNotify.argtypes = [wintypes.LONG, wintypes.UINT, wintypes.LPVOID, wintypes.LPVOID]
+        ctypes.windll.shell32.SHChangeNotify.restype = None
+    except Exception:
+        pass
+    _win32_configured = True
+
+
+def _send(*events: _INPUT) -> int:
+    if sys.platform != "win32" or not events:
+        return 0
+    _configure_win32()
     arr = (_INPUT * len(events))(*events)
-    ctypes.windll.user32.SendInput(len(events), ctypes.byref(arr), ctypes.sizeof(_INPUT))
+    sent = int(ctypes.windll.user32.SendInput(len(events), ctypes.byref(arr), ctypes.sizeof(_INPUT)))
+    if sent < len(events):
+        log.warning("SendInput delivered %d/%d events (target window may be elevated/UIPI-protected).", sent, len(events))
+    return sent
 
 
 def _abs_coords(x: int, y: int) -> tuple[int, int]:
@@ -133,6 +212,7 @@ def _key_event(vk: int = 0, scan: int = 0, flags: int = 0) -> _INPUT:
 def cursor_pos() -> tuple[int, int]:
     if sys.platform != "win32":
         return (0, 0)
+    _configure_win32()
     pt = wintypes.POINT()
     ctypes.windll.user32.GetCursorPos(ctypes.byref(pt))
     return int(pt.x), int(pt.y)
@@ -146,34 +226,64 @@ def user_moved_mouse(expected: tuple[int, int] | None, threshold: int = 24) -> b
 
 
 def _window_pid(hwnd: int) -> int:
+    _configure_win32()
     pid = wintypes.DWORD()
     ctypes.windll.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
     return int(pid.value)
+
+
+def _is_cloaked(hwnd: int) -> bool:
+    try:
+        cloaked = wintypes.DWORD(0)
+        hr = ctypes.windll.dwmapi.DwmGetWindowAttribute(hwnd, _DWMWA_CLOAKED, ctypes.byref(cloaked), ctypes.sizeof(cloaked))
+        return hr == 0 and bool(cloaked.value)
+    except Exception:
+        return False
 
 
 def foreground_hwnd() -> int:
     """Return the active external (non-OpenDive) window handle, or 0."""
     if sys.platform != "win32":
         return 0
+    _configure_win32()
     u32 = ctypes.windll.user32
-    hwnd = int(u32.GetForegroundWindow())
+    hwnd = int(u32.GetForegroundWindow() or 0)
     if hwnd and _window_pid(hwnd) != os.getpid():
         return hwnd
-    cur = hwnd
-    for _ in range(60):
-        cur = int(u32.GetWindow(cur, 2))  # GW_HWNDNEXT
+    cur = hwnd or int(u32.GetTopWindow(0) or 0)
+    for _ in range(80):
         if not cur:
             break
-        if u32.IsWindowVisible(cur) and _window_pid(cur) != os.getpid():
+        if (
+            cur != hwnd
+            and u32.IsWindowVisible(cur)
+            and not u32.IsIconic(cur)
+            and not (u32.GetWindowLongW(cur, _GWL_EXSTYLE) & _WS_EX_TOOLWINDOW)
+            and _window_pid(cur) != os.getpid()
+            and not _is_cloaked(cur)
+        ):
             rect = wintypes.RECT()
             if u32.GetWindowRect(cur, ctypes.byref(rect)) and rect.right - rect.left > 80:
                 return cur
+        cur = int(u32.GetWindow(cur, 2) or 0)  # GW_HWNDNEXT
     return 0
+
+
+def window_center(hwnd: int) -> tuple[int, int] | None:
+    """Return the screen center point of hwnd, or None if unavailable."""
+    if sys.platform != "win32" or not hwnd:
+        return None
+    _configure_win32()
+    rect = wintypes.RECT()
+    if ctypes.windll.user32.GetWindowRect(hwnd, ctypes.byref(rect)) and rect.right > rect.left and rect.bottom > rect.top:
+        return (int((rect.left + rect.right) // 2), int((rect.top + rect.bottom) // 2))
+    return None
 
 
 def foreground_title(hwnd: int | None = None) -> str:
     if sys.platform != "win32":
         return ""
+    _configure_win32()
     target = foreground_hwnd() if hwnd is None else hwnd
     if not target:
         return ""
@@ -186,12 +296,13 @@ def focus_hwnd(hwnd: int) -> bool:
     """Reliably restore foreground focus on Windows using AttachThreadInput fallback."""
     if sys.platform != "win32" or not hwnd:
         return False
+    _configure_win32()
     u32 = ctypes.windll.user32
-    if int(u32.GetForegroundWindow()) == hwnd:
+    if int(u32.GetForegroundWindow() or 0) == hwnd:
         return True
-    cur_fg = int(u32.GetForegroundWindow())
-    cur_tid = u32.GetWindowThreadProcessId(cur_fg, None) if cur_fg else 0
-    dst_tid = u32.GetWindowThreadProcessId(hwnd, None)
+    cur_fg = int(u32.GetForegroundWindow() or 0)
+    cur_tid = int(u32.GetWindowThreadProcessId(cur_fg, None)) if cur_fg else 0
+    dst_tid = int(u32.GetWindowThreadProcessId(hwnd, None))
     attached = False
     try:
         if cur_tid and dst_tid and cur_tid != dst_tid:
@@ -201,7 +312,7 @@ def focus_hwnd(hwnd: int) -> bool:
     finally:
         if attached:
             u32.AttachThreadInput(cur_tid, dst_tid, False)
-    return int(u32.GetForegroundWindow()) == hwnd
+    return int(u32.GetForegroundWindow() or 0) == hwnd
 
 
 def move(x: int, y: int) -> tuple[int, int]:
@@ -224,30 +335,33 @@ def click(x: int, y: int, *, button: str = "left", clicks: int = 1) -> tuple[int
 
 def live_click(x: int, y: int) -> tuple[int, int]:
     """Move and click in one SendInput call after the final window check."""
-    nx, ny = _abs_coords(x, y)
-    _send(_mouse_event(_MOUSEEVENTF_MOVE | _MOUSEEVENTF_ABSOLUTE | _MOUSEEVENTF_VIRTUALDESK, nx, ny),
-          _mouse_event(_MOUSEEVENTF_LEFTDOWN), _mouse_event(_MOUSEEVENTF_LEFTUP))
+    if sys.platform == "win32":
+        nx, ny = _abs_coords(x, y)
+        _send(_mouse_event(_MOUSEEVENTF_MOVE | _MOUSEEVENTF_ABSOLUTE | _MOUSEEVENTF_VIRTUALDESK, nx, ny),
+              _mouse_event(_MOUSEEVENTF_LEFTDOWN), _mouse_event(_MOUSEEVENTF_LEFTUP))
     return x, y
 
 
 def drag(x1: int, y1: int, x2: int, y2: int, *, should_abort=None) -> tuple[int, int]:
-    move(x1, y1)
+    last_pos = move(x1, y1)
     _send(_mouse_event(_MOUSEEVENTF_LEFTDOWN))
     try:
         steps = 8
         for step in range(1, steps + 1):
-            if should_abort and should_abort():
+            if (should_abort and should_abort()) or user_moved_mouse(last_pos):
                 break
             t = step / steps
-            move(round(x1 + (x2 - x1) * t), round(y1 + (y2 - y1) * t))
+            last_pos = move(round(x1 + (x2 - x1) * t), round(y1 + (y2 - y1) * t))
             time.sleep(0.015)
     finally:
         _send(_mouse_event(_MOUSEEVENTF_LEFTUP))
-    return (x2, y2)
+    return last_pos
 
 
 def scroll(x: int, y: int, amount: int) -> tuple[int, int]:
     move(x, y)
+    if amount == 0:
+        return (x, y)
     # Positive amount scrolls down (matches browser/model convention); Win32 wheel is inverted.
     wheel = -max(_WHEEL_DELTA, round(abs(amount) / 120) * _WHEEL_DELTA) * (1 if amount > 0 else -1)
     _send(_mouse_event(_MOUSEEVENTF_WHEEL, data=wheel))
@@ -276,14 +390,15 @@ def type_text(text: str) -> None:
         _send(*events[i : i + 128])
 
 
-def _resolve_vk(key: str) -> tuple[int, bool]:
+def _resolve_vk(key: str) -> tuple[int, int]:
     k = key.strip().casefold()
     if k in VK_MAP:
-        return VK_MAP[k], False
+        return VK_MAP[k], 0
     if len(key) == 1 and sys.platform == "win32":
-        res = ctypes.windll.user32.VkKeyScanW(ord(key))
+        _configure_win32()
+        res = ctypes.windll.user32.VkKeyScanW(key)
         if res != -1:
-            return res & 0xFF, bool((res >> 8) & 1)
+            return res & 0xFF, (res >> 8) & 0x07
     raise ValueError(f"Unsupported key: {key!r}")
 
 
@@ -291,17 +406,53 @@ def press_keys(keys: list[str] | tuple[str, ...]) -> None:
     if not keys or sys.platform != "win32":
         return
     lowered = [k.strip().casefold() for k in keys]
-    has_chord_mod = any(k in {"ctrl", "control", "alt", "win", "meta", "super", "cmd"} for k in lowered)
-    explicit_shift = "shift" in lowered
+    has_chord_mod = any(k in {"ctrl", "control", "ctrl_l", "ctrl_r", "alt", "alt_l", "alt_r", "win", "meta", "super", "cmd"} for k in lowered)
+    explicit_shift = any(k in {"shift", "shift_l", "shift_r"} for k in lowered)
     vks: list[int] = []
     for key in keys:
         lookup = key.lower() if (has_chord_mod and not explicit_shift and len(key) == 1 and key.isalpha()) else key
-        vk, need_shift = _resolve_vk(lookup)
-        if need_shift and 0x10 not in vks:
-            vks.append(0x10)
+        vk, mod_bits = _resolve_vk(lookup)
+        for bit, mod_vk in ((1, 0x10), (2, 0x11), (4, 0x12)):
+            if (mod_bits & bit) and mod_vk not in vks:
+                vks.append(mod_vk)
         vks.append(vk)
-    events = [_key_event(vk=vk) for vk in vks] + [_key_event(vk=vk, flags=_KEYEVENTF_KEYUP) for vk in reversed(vks)]
+    events = [
+        _key_event(vk=vk, flags=_KEYEVENTF_EXTENDEDKEY if vk in _EXTENDED_VKS else 0)
+        for vk in vks
+    ] + [
+        _key_event(vk=vk, flags=_KEYEVENTF_KEYUP | (_KEYEVENTF_EXTENDEDKEY if vk in _EXTENDED_VKS else 0))
+        for vk in reversed(vks)
+    ]
     _send(*events)
+
+
+def _strip_quotes(token: str) -> str:
+    if len(token) >= 2 and token[0] == token[-1] and token[0] in {'"', "'"}:
+        return token[1:-1]
+    return token
+
+
+def _resolve_app_path(app_name: str) -> str | None:
+    """Resolve Windows App Paths registry entries (e.g. chrome -> chrome.exe) without a shell."""
+    if sys.platform != "win32" or not app_name or any(sep in app_name for sep in ("\\", "/")):
+        return None
+    try:
+        import winreg
+    except ImportError:
+        return None
+    exe = app_name if app_name.lower().endswith(".exe") else f"{app_name}.exe"
+    subkey = rf"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{exe}"
+    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        try:
+            with winreg.OpenKey(hive, subkey) as key:
+                resolved, _ = winreg.QueryValueEx(key, "")
+                if isinstance(resolved, str) and resolved.strip():
+                    candidate = _strip_quotes(resolved.strip())
+                    if Path(candidate).is_file():
+                        return candidate
+        except OSError:
+            continue
+    return None
 
 
 def launch(target: str) -> None:
@@ -315,22 +466,36 @@ def launch(target: str) -> None:
         if not parsed.netloc or not webbrowser.open(value, new=0, autoraise=True):
             raise RuntimeError("Could not open web URL.")
         return
-    if scheme == "ms-settings" or Path(value).exists():
+    unquoted = _strip_quotes(value)
+    is_explicit_path = Path(unquoted).is_absolute() or ("\\" in unquoted) or ("/" in unquoted)
+    if scheme == "ms-settings" or (is_explicit_path and Path(unquoted).exists()):
         startfile = getattr(os, "startfile", None)
         if startfile is None:
             raise RuntimeError("Shell launch unavailable on this platform.")
-        startfile(value)
+        startfile(unquoted if scheme != "ms-settings" else value)
         return
-    argv = shlex.split(value, posix=False)
-    if not argv:
+    argv = [_strip_quotes(tok) for tok in shlex.split(value, posix=False)]
+    if not argv or not argv[0]:
         raise ValueError("Empty launch command.")
-    subprocess.Popen(
-        argv,
-        shell=False,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        creationflags=int(getattr(subprocess, "CREATE_NO_WINDOW", 0)),
-    )
+    try:
+        subprocess.Popen(
+            argv,
+            shell=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=int(getattr(subprocess, "CREATE_NO_WINDOW", 0)),
+        )
+    except FileNotFoundError:
+        resolved = _resolve_app_path(argv[0])
+        if not resolved:
+            raise
+        subprocess.Popen(
+            [resolved, *argv[1:]],
+            shell=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=int(getattr(subprocess, "CREATE_NO_WINDOW", 0)),
+        )
 
 
 APP_USER_MODEL_ID = "OpenDive.Desktop"

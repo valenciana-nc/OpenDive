@@ -205,12 +205,17 @@ def _blur(a, radius, passes=3):
     return a
 
 
-@lru_cache(maxsize=2)
+@lru_cache(maxsize=8)
 def _mark_shadow(rgb: tuple) -> QImage:
     """A soft, blurred copy of the arrow, padded by a quarter of its size on each side."""
-    src = _mark().toImage().convertToFormat(QImage.Format.Format_ARGB32)
+    mark = _mark()
+    if mark.isNull():
+        return QImage()
+    src = mark.toImage().convertToFormat(QImage.Format.Format_ARGB32)
     src = src.scaled(128, 128, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
     bits = src.constBits()
+    if bits is None or src.sizeInBytes() == 0:
+        return QImage()
     bits.setsize(src.sizeInBytes())
     a = np.frombuffer(bits, np.uint8).reshape(128, src.bytesPerLine() // 4, 4)[:, :128, 3].astype(np.float32)
     a = _blur(np.pad(a, 32), 5)
@@ -226,11 +231,13 @@ def paint_orb(painter: QPainter, rect: QRectF, seconds: float, *, energy: float 
     ``energy`` (0 to 1) churns the smoke, deepens the colour and lifts the glow.
     ``muted`` drains the colour, for a microphone that is off.
     """
+    r = min(rect.width(), rect.height()) / 2
+    if r <= 0:
+        return
     p = painter
     p.save()
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
     p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-    r = min(rect.width(), rect.height()) / 2
     p.translate(rect.center())
     p.scale(r, r)
     t = math.tau * (seconds % 12) / 12
@@ -249,10 +256,13 @@ def paint_orb(painter: QPainter, rect: QRectF, seconds: float, *, energy: float 
     size = min(240, max(64, round(2 * r * p.device().devicePixelRatioF())))
     p.drawImage(QRectF(-1, -1, 2, 2), _ball(size, t, energy, muted))
     # A small mark keeps the smoke the main thing you see; a soft shadow lifts it off the frost.
-    s = 0.34 if r > 40 else 0.38
-    p.drawImage(QRectF(-1.5 * s, -1.5 * s + 0.04, 3 * s, 3 * s), _mark_shadow((60, 60, 70) if muted else tint(36, 23, 112).getRgb()[:3]))
     mark = _mark()
-    p.drawPixmap(QRectF(-s, -s, s * 2, s * 2), mark, QRectF(mark.rect()))
+    if not mark.isNull():
+        s = 0.34 if r > 40 else 0.38
+        shadow_img = _mark_shadow((60, 60, 70) if muted else tint(36, 23, 112).getRgb()[:3])
+        if not shadow_img.isNull():
+            p.drawImage(QRectF(-1.5 * s, -1.5 * s + 0.04, 3 * s, 3 * s), shadow_img)
+        p.drawPixmap(QRectF(-s, -s, s * 2, s * 2), mark, QRectF(mark.rect()))
     p.restore()
 
 

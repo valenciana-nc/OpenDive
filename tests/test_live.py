@@ -372,3 +372,32 @@ def test_cancel_interrupts_a_blocked_capture_and_reaps_the_process():
         feed.close()
     assert started.is_set() and feed.pipe.closed
     assert all(child.pid != pid for child in multiprocessing.active_children())
+
+
+def test_parse_decision_strips_markdown_fences_and_realtime_prunes_old_frames(rig):
+    parsed = realtime.parse_decision("```json\n" + json.dumps(DONE) + "\n```")
+    assert parsed["kind"] == "done"
+
+    agent, wire, _, _ = rig
+    wire.results = deque([act(CLICK), act(CLICK), DONE])
+    report = agent.run("three frames")
+    assert report.ok and report.steps == 3
+    sent_types = [e["type"] for e in wire.sent]
+    assert "conversation.item.delete" in sent_types
+
+
+def test_mid_run_confirm_resyncs_cursor_after_dialog_click(rig):
+    agent, wire, _, _ = rig
+    wire.results = deque([act(dict(KEY, keys=["delete"])), DONE])
+
+    # Simulate user moving mouse to click "Yes" in the modal confirmation dialog.
+    def confirm_and_move(reason, label):
+        if "delete" in reason.lower() or label == "Next":
+            agent.driver.cursor_pos.return_value = (500, 500)
+            agent.driver.user_moved_mouse.side_effect = lambda exp: exp != (500, 500)
+        return True
+
+    agent.confirm.side_effect = confirm_and_move
+    report = agent.run("delete item")
+    assert report.ok
+    agent.driver.press_keys.assert_called_once_with(["delete"])

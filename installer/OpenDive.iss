@@ -1,6 +1,7 @@
 [Setup]
 AppId={{8B334C83-516F-403E-A398-45B36463079D}
 AppName=OpenDive
+AppMutex=Local\OpenDive.Desktop.SingleInstance
 AppVersion={#Version}
 VersionInfoVersion={#Version}.0
 AppPublisher=OpenDive contributors
@@ -35,3 +36,13 @@ Name: "{autodesktop}\OpenDive"; Filename: "{app}\OpenDive.exe"; WorkingDir: "{ap
 
 [Run]
 Filename: "{app}\OpenDive.exe"; Description: "Launch OpenDive"; Flags: nowait postinstall skipifsilent
+
+[UninstallDelete]
+Type: files; Name: "{app}\.env"
+Type: files; Name: "{app}\.env.*.tmp"
+Type: filesandordirs; Name: "{app}\logs"
+Type: files; Name: "{localappdata}\OpenDive\auth.dpapi"
+Type: files; Name: "{localappdata}\OpenDive\signed_out"
+Type: files; Name: "{localappdata}\OpenDive\.env"
+Type: filesandordirs; Name: "{localappdata}\OpenDive\logs"
+Type: dirifempty; Name: "{localappdata}\OpenDive"

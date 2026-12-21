@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -11,13 +12,21 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser()
+def _same_executable(a: Path, b: Path) -> bool:
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return os.path.normcase(str(a.resolve())) == os.path.normcase(str(b.resolve()))
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--setup-only", action="store_true", help="Install and check voice without opening the app")
-    args = parser.parse_args()
+    args, extra = parser.parse_known_args(argv)
     python = Path(sys.executable)
     runtime = ROOT / "data" / "python-3.12.10"
-    if python != runtime / "tools" / "python.exe":
+    expected_python = runtime / "tools" / "python.exe"
+    if not _same_executable(python, expected_python):
         raise SystemExit("Use OpenDive.cmd to start the portable installation.")
 
     requirements = ROOT / "requirements.txt"
@@ -56,6 +65,9 @@ def main() -> None:
     if changed:
         marker.write_text(fingerprint, encoding="ascii")
     if not args.setup_only:
+        if extra:
+            res = subprocess.run([str(python), "-E", "-s", str(ROOT / "main.py"), *extra], cwd=ROOT)
+            raise SystemExit(res.returncode)
         subprocess.Popen([str(python.with_name("pythonw.exe")), "-E", "-s", str(ROOT / "main.py")], cwd=ROOT)
 
 

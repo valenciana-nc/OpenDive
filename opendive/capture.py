@@ -19,11 +19,17 @@ class Frame:
     origin_y: int
     scale: float
     probe: np.ndarray  # (64, 96, 3) uint8 RGB probe for instant change detection
+    phys_width: int = 0
+    phys_height: int = 0
 
     def to_screen(self, x_norm: float, y_norm: float) -> tuple[int, int]:
         """Map 0..1000 normalized screenshot coordinates to physical Win32 pixels."""
         x = max(0.0, min(1000.0, float(x_norm)))
         y = max(0.0, min(1000.0, float(y_norm)))
+        if self.phys_width > 0 and self.phys_height > 0:
+            px = self.origin_x + round(x * (self.phys_width - 1) / 1000.0)
+            py = self.origin_y + round(y * (self.phys_height - 1) / 1000.0)
+            return int(px), int(py)
         px = self.origin_x + round(x * self.width / (1000.0 * self.scale))
         py = self.origin_y + round(y * self.height / (1000.0 * self.scale))
         return int(px), int(py)
@@ -82,7 +88,8 @@ class ScreenCapture:
             img = img.resize((round(img.width * scale), round(img.height * scale)), Image.Resampling.BILINEAR)
         buf = io.BytesIO()
         img.save(buf, format="JPEG", quality=self.jpeg_quality)
-        return Frame(buf.getvalue(), img.width, img.height, mon["left"], mon["top"], scale, probe)
+        return Frame(buf.getvalue(), img.width, img.height, mon["left"], mon["top"], scale, probe,
+                     phys_width=shot.width, phys_height=shot.height)
 
     def grab_probe(self, point: tuple[int, int] | None = None) -> np.ndarray:
         sct = self._sct()

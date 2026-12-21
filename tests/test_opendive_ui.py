@@ -333,6 +333,92 @@ class OpenDiveUiTests(unittest.TestCase):
         self.assertEqual(code, 0)
         logout.assert_called_once()
 
+    def test_orb_edge_shift_restores_when_status_clears_while_chat_open(self) -> None:
+        orb = FloatingOrb()
+        orb.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+        orb.show()
+        try:
+            bounds = orb.screen().availableGeometry()
+            orb.move(bounds.right() - orb.width(), bounds.top() + 20)
+            orig_x = orb.x()
+            orb.set_status_text("This is a very long status message that widens the pill")
+            orb.toggle_chat(True)
+            orb.set_status_text("")  # auto-hide fires while quick chat is open
+            orb.toggle_chat(False)
+            self.assertEqual(orb.x(), orig_x)
+            self.assertEqual(orb._bubble_shift, 0)
+            self.assertEqual(orb._bar_shift, 0)
+        finally:
+            orb.close()
+            orb.deleteLater()
+
+    def test_orb_cancels_hold_on_hide_and_lava_survives_missing_mark(self) -> None:
+        orb = FloatingOrb()
+        orb.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+        ended = []
+        orb.voice_hold_finished.connect(lambda: ended.append(True))
+        orb.show()
+        try:
+            orb._hold_active = True
+            orb.hide()
+            self.assertFalse(orb._hold_active)
+            self.assertEqual(ended, [True])
+        finally:
+            orb.close()
+            orb.deleteLater()
+
+        from PyQt6.QtGui import QPixmap
+        lava._mark.cache_clear()
+        lava._mark_shadow.cache_clear()
+        with patch.object(lava, "_mark", return_value=QPixmap()):
+            img = QImage(64, 64, QImage.Format.Format_ARGB32_Premultiplied)
+            img.fill(Qt.GlobalColor.transparent)
+            p = QPainter(img)
+            paint_orb(p, img.rect().toRectF(), 0.5)
+            p.end()
+            self.assertGreater(img.pixelColor(32, 32).alpha(), 200)
+        lava._mark.cache_clear()
+        lava._mark_shadow.cache_clear()
+
+    def test_settings_rejects_non_ascii_key_and_preserves_login_pending(self) -> None:
+        dlg = SettingsDialog(email=None, model="gpt-6.1-terra")
+        saved = []
+        dlg.api_key_saved.connect(lambda k, b, m: saved.append((k, b, m)))
+        try:
+            dlg._key_input.setText("sk-bad-\u2014-key")
+            dlg._on_save_api()
+            self.assertEqual(saved, [])
+            self.assertIn("ASCII", dlg._api_msg.text())
+
+            dlg._on_chatgpt_login()
+            self.assertFalse(dlg._cg_login_btn.isEnabled())
+            # Account refresh while browser login is still open must not re-enable the button
+            dlg.set_chatgpt_account(None)
+            self.assertFalse(dlg._cg_login_btn.isEnabled())
+            dlg.on_login_result(False, "Timed out")
+            self.assertTrue(dlg._cg_login_btn.isEnabled())
+        finally:
+            dlg.deleteLater()
+
+    def test_pointer_window_secondary_monitor_mixed_dpi_mapping(self) -> None:
+        from unittest.mock import MagicMock
+        from PyQt6.QtCore import QRect
+        from opendive.ui import _PointerWindow
+
+        fake_screen = MagicMock()
+        # Secondary monitor at physical x=1920, 150% DPI -> logical size 1280x720 (physical 1920x1080)
+        fake_screen.geometry.return_value = QRect(1920, 0, 1280, 720)
+        fake_screen.devicePixelRatio.return_value = 1.5
+        win = _PointerWindow(fake_screen)
+        try:
+            win.show_physical(2070.0, 150.0)
+            self.assertIsNotNone(win._pt)
+            self.assertAlmostEqual(win._pt.x(), 100.0, places=3)
+            self.assertAlmostEqual(win._pt.y(), 100.0, places=3)
+        finally:
+            win.close()
+            win.deleteLater()
+
 
 if __name__ == "__main__":
     unittest.main()

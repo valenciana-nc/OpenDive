@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import base64
 import json
+import re
+import threading
 import time
 import uuid
 from typing import Any, Callable
@@ -101,31 +103,73 @@ class CodexClient:
         self._explicit_model = model
         self._explicit_effort = effort
         self._explicit_fast = fast
-        self._session = session or requests.Session()
+        self._injected_session = session
+        self._tls = threading.local()
+        self._lock = threading.RLock()
+        self._active_resp: requests.Response | None = None
         self.reload()
 
+    def _get_session(self) -> requests.Session:
+        if self._injected_session is not None:
+            return self._injected_session
+        sess = getattr(self._tls, "session", None)
+        if sess is None:
+            sess = requests.Session()
+            self._tls.session = sess
+        return sess
+
+    def abort_active(self) -> None:
+        """Close any active streaming HTTP response so cancellation unblocks promptly."""
+        with self._lock:
+            resp = self._active_resp
+        if resp is not None:
+            try:
+                resp.close()
+            except Exception:
+                pass
+
     def reload(self) -> None:
-        self.model = self._explicit_model or env("OPENDIVE_MODEL", DEFAULT_MODEL)
-        self.effort = self._explicit_effort or env("OPENDIVE_EFFORT", DEFAULT_EFFORT)
-        self.fast = env_bool("OPENDIVE_FAST", True) if self._explicit_fast is None else self._explicit_fast
-        self._api_key = env("OPENAI_API_KEY")
-        self._base_url = env("OPENDIVE_API_BASE_URL").rstrip("/")
-        self._use_api_key = env_bool("OPENDIVE_USE_API_KEY", False) and bool(self._api_key)
+        with self._lock:
+            self.model = self._explicit_model or env("OPENDIVE_MODEL", DEFAULT_MODEL)
+            self.effort = self._explicit_effort or env("OPENDIVE_EFFORT", DEFAULT_EFFORT)
+            self.fast = env_bool("OPENDIVE_FAST", True) if self._explicit_fast is None else self._explicit_fast
+            self._api_key = env("OPENAI_API_KEY")
+            self._base_url = env("OPENDIVE_API_BASE_URL").rstrip("/")
+            self._use_api_key = env_bool("OPENDIVE_USE_API_KEY", False) and bool(self._api_key)
 
     @property
     def provider_summary(self) -> str:
-        if self._use_api_key:
-            host = urlsplit(self._base_url).hostname if self._base_url else "OpenAI"
-            return f"{self.model} · API ({host or 'OpenAI'})"
-        return f"{self.model} · ChatGPT"
+        with self._lock:
+            if self._use_api_key:
+                host = urlsplit(self._base_url).hostname if self._base_url else "OpenAI"
+                return f"{self.model} · API ({host or 'OpenAI'})"
+            return f"{self.model} · ChatGPT"
 
     def _is_custom_compat(self) -> bool:
-        return self._use_api_key and bool(self._base_url) and self._base_url.rstrip("/") != OPENAI_BASE
+        with self._lock:
+            return self._use_api_key and bool(self._base_url) and self._base_url.rstrip("/") != OPENAI_BASE
 
-    def _endpoint_and_headers(self, *, force_refresh: bool = False) -> tuple[str, dict[str, str]]:
-        if self._use_api_key:
-            url = f"{self._base_url}/chat/completions" if self._is_custom_compat() else API_URL
-            return url, {"Authorization": f"Bearer {self._api_key}", "Content-Type": "application/json"}
+    def _snapshot(self) -> tuple[str, str, bool, bool, str, str]:
+        with self._lock:
+            return self.model, self.effort, self.fast, self._use_api_key, self._api_key, self._base_url
+
+    def _endpoint_and_headers(
+        self, *, force_refresh: bool = False, use_api_key: bool | None = None, api_key: str | None = None,
+        base_url: str | None = None,
+    ) -> tuple[str, dict[str, str]]:
+        if use_api_key is None or api_key is None or base_url is None:
+            _, _, _, use_api_key, api_key, base_url = self._snapshot()
+        if use_api_key:
+            if base_url:
+                err = validate_base_url(base_url)
+                if err:
+                    raise ClientError(err)
+            is_custom = bool(base_url) and base_url.rstrip("/") != OPENAI_BASE
+            if is_custom:
+                url = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
+            else:
+                url = API_URL
+            return url, {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
         token, account_id = auth.get_credentials(force_refresh=force_refresh)
         headers = {
             "Authorization": f"Bearer {token}", "Content-Type": "application/json",
@@ -140,9 +184,11 @@ class CodexClient:
         note: str = "", should_abort: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         abort = should_abort or (lambda: False)
+        model, effort, fast, use_api_key, api_key, base_url = self._snapshot()
+        is_custom = use_api_key and bool(base_url) and base_url.rstrip("/") != OPENAI_BASE
         prompt = f"Goal: {goal}" + (f"\nActive window: {window_title}" if window_title else "") + (f"\nLast step: {note}" if note else "")
         data_url = f"data:image/jpeg;base64,{base64.b64encode(jpeg).decode('ascii')}"
-        if self._is_custom_compat():
+        if is_custom:
             msgs: list[dict[str, Any]] = [
                 {"role": "system", "content": SYSTEM_PROMPT + "\nReturn JSON matching:\n" + json.dumps(STEP_SCHEMA)},
             ]
@@ -151,63 +197,89 @@ class CodexClient:
                 if txt:
                     msgs.append({"role": h.get("role", "user"), "content": txt})
             msgs.append({"role": "user", "content": [{"type": "text", "text": prompt}, {"type": "image_url", "image_url": {"url": data_url}}]})
-            body: dict[str, Any] = {"model": self.model, "messages": msgs}
-            return _parse_step(self._stream_request(body, abort))
+            body: dict[str, Any] = {"model": model, "messages": msgs}
+            return _parse_step(self._stream_request(body, abort, use_api_key=use_api_key, api_key=api_key, base_url=base_url))
 
         items = list(history or ())[-8:] + [{
             "role": "user",
             "content": [{"type": "input_text", "text": prompt}, {"type": "input_image", "image_url": data_url}],
         }]
         body = {
-            "model": self.model, "store": False, "stream": True, "instructions": SYSTEM_PROMPT, "input": items,
-            "reasoning": {"effort": self.effort},
+            "model": model, "store": False, "stream": True, "instructions": SYSTEM_PROMPT, "input": items,
+            "reasoning": {"effort": effort},
             "text": {"format": {"type": "json_schema", "name": "opendive_step", "strict": True, "schema": STEP_SCHEMA}},
         }
-        if self.fast:
+        if fast:
             body["service_tier"] = "priority"
-        return _parse_step(self._stream_request(body, abort))
+        return _parse_step(self._stream_request(body, abort, use_api_key=use_api_key, api_key=api_key, base_url=base_url))
 
-    def _stream_request(self, body: dict[str, Any], abort: Callable[[], bool]) -> str:
-        refreshed, last_err = False, None
-        for attempt in range(3):
+    def _stream_request(
+        self, body: dict[str, Any], abort: Callable[[], bool], *,
+        use_api_key: bool | None = None, api_key: str | None = None, base_url: str | None = None,
+    ) -> str:
+        if use_api_key is None or api_key is None or base_url is None:
+            _, _, _, use_api_key, api_key, base_url = self._snapshot()
+        sess = self._get_session()
+        refreshed, transient_failures, last_err = False, 0, None
+        for _ in range(7):
             if abort():
                 raise CancelledError("Stopped by user.")
-            url, headers = self._endpoint_and_headers(force_refresh=refreshed)
+            url, headers = self._endpoint_and_headers(
+                force_refresh=refreshed, use_api_key=use_api_key, api_key=api_key, base_url=base_url,
+            )
             headers["X-Client-Request-Id"] = uuid.uuid4().hex
             try:
-                with self._session.post(url, headers=headers, json=body, timeout=(8, 60), stream=True) as resp:
-                    if resp.status_code == 200:
-                        return _read_sse_text(resp, abort)
-                    if resp.status_code == 401 and not self._use_api_key and not refreshed:
-                        refreshed = True
-                        continue
-                    err = (resp.text or "")[:300]
-                    if resp.status_code == 400 and "service_tier" in body and "tier" in err.lower():
-                        self.fast = False
-                        body = {k: v for k, v in body.items() if k != "service_tier"}
-                        continue
-                    if resp.status_code == 400 and "reasoning" in body and "reasoning" in err.lower():
-                        body = {k: v for k, v in body.items() if k != "reasoning"}
-                        continue
-                    if resp.status_code in {401, 403}:
-                        raise ClientError("ChatGPT sign-in expired or unauthorized. Sign in again.")
-                    if resp.status_code in RETRYABLE:
-                        last_err = ClientError(f"OpenAI temporary error (HTTP {resp.status_code}).")
-                        raw_ra = resp.headers.get("Retry-After")
-                        try:
-                            delay = max(0.1, min(5.0, float(raw_ra))) if raw_ra else 0.5 * (2**attempt)
-                        except ValueError:
-                            delay = 0.5 * (2**attempt)
-                    else:
-                        raise ClientError(f"Model request failed (HTTP {resp.status_code}): {err}")
+                with sess.post(url, headers=headers, json=body, timeout=(8, 60), stream=True) as resp:
+                    with self._lock:
+                        self._active_resp = resp
+                    try:
+                        if resp.status_code == 200:
+                            return _read_sse_text(resp, abort)
+                        if resp.status_code == 401 and not use_api_key and not refreshed:
+                            refreshed = True
+                            continue
+                        raw_err = resp.text or ""
+                        err_lower = raw_err[:4096].lower()
+                        err = raw_err[:300]
+                        if resp.status_code == 400 and "service_tier" in body and "tier" in err_lower:
+                            with self._lock:
+                                self.fast = False
+                            body = {k: v for k, v in body.items() if k != "service_tier"}
+                            continue
+                        if resp.status_code == 400 and "reasoning" in body and "reasoning" in err_lower:
+                            body = {k: v for k, v in body.items() if k != "reasoning"}
+                            continue
+                        if resp.status_code in {401, 403}:
+                            if use_api_key:
+                                raise ClientError(f"API key unauthorized (HTTP {resp.status_code}). Check your API key and permissions.")
+                            raise ClientError("ChatGPT sign-in expired or unauthorized. Sign in again.")
+                        if resp.status_code in RETRYABLE:
+                            last_err = ClientError(f"OpenAI temporary error (HTTP {resp.status_code}).")
+                            raw_ra = resp.headers.get("Retry-After")
+                            try:
+                                delay = max(0.1, min(5.0, float(raw_ra))) if raw_ra else 0.5 * (2**transient_failures)
+                            except ValueError:
+                                delay = 0.5 * (2**transient_failures)
+                            transient_failures += 1
+                        else:
+                            raise ClientError(f"Model request failed (HTTP {resp.status_code}): {err}")
+                    finally:
+                        with self._lock:
+                            if self._active_resp is resp:
+                                self._active_resp = None
             except (requests.RequestException, TimeoutError) as exc:
-                last_err, delay = ClientError(f"Network error contacting OpenAI: {exc}"), 0.5 * (2**attempt)
-            if attempt < 2:
-                end = time.monotonic() + delay
-                while time.monotonic() < end:
-                    if abort():
-                        raise CancelledError("Stopped by user.")
-                    time.sleep(min(0.05, max(0.0, end - time.monotonic())))
+                if abort():
+                    raise CancelledError("Stopped by user.") from exc
+                last_err = ClientError(f"Network error contacting OpenAI: {exc}")
+                delay = 0.5 * (2**transient_failures)
+                transient_failures += 1
+            if transient_failures >= 3:
+                break
+            end = time.monotonic() + delay
+            while time.monotonic() < end:
+                if abort():
+                    raise CancelledError("Stopped by user.")
+                time.sleep(min(0.05, max(0.0, end - time.monotonic())))
         raise last_err or ClientError("Model request failed.")
 
 
@@ -217,6 +289,9 @@ def _extract_output(payload: dict[str, Any]) -> str:
         content = (choices[0].get("message") or {}).get("content")
         if isinstance(content, str):
             return content.strip()
+        delta = (choices[0].get("delta") or {}).get("content")
+        if isinstance(delta, str):
+            return delta
     return " ".join(
         c["text"]
         for item in (payload.get("output") or ()) if isinstance(item, dict) and item.get("type") == "message"
@@ -226,7 +301,10 @@ def _extract_output(payload: dict[str, Any]) -> str:
 
 
 def _read_sse_text(resp: requests.Response, abort: Callable[[], bool]) -> str:
-    deltas, done = [], []
+    deltas: list[str] = []
+    done: list[str] = []
+    raw_lines: list[str] = []
+    saw_sse = False
     for raw_line in resp.iter_lines():
         if abort():
             raise CancelledError("Stopped by user.")
@@ -234,9 +312,10 @@ def _read_sse_text(resp: requests.Response, abort: Callable[[], bool]) -> str:
             continue
         line = raw_line.decode("utf-8", errors="replace") if isinstance(raw_line, (bytes, bytearray)) else str(raw_line)
         if not line.startswith("data:"):
-            if line.strip().startswith("{"):
-                return _extract_output(json.loads(line.strip()))
+            if not saw_sse and not line.startswith(("event:", "id:", "retry:", ":")):
+                raw_lines.append(line)
             continue
+        saw_sse = True
         raw = line[5:].strip()
         if not raw or raw == "[DONE]":
             continue
@@ -247,6 +326,14 @@ def _read_sse_text(resp: requests.Response, abort: Callable[[], bool]) -> str:
         if not isinstance(ev, dict):
             continue
         etype = ev.get("type")
+        if etype == "error":
+            err = ev.get("error")
+            msg = err.get("message") if isinstance(err, dict) else (err or ev.get("message") or "Unknown stream error")
+            raise ClientError(f"Model stream error: {str(msg)[:300]}")
+        if etype == "response.failed":
+            err = (ev.get("response") or {}).get("error")
+            msg = err.get("message") if isinstance(err, dict) else "Response failed."
+            raise ClientError(f"Model response failed: {str(msg)[:300]}")
         if etype == "response.output_text.delta" and isinstance(ev.get("delta"), str):
             deltas.append(ev["delta"])
         elif etype == "response.output_item.done":
@@ -257,18 +344,40 @@ def _read_sse_text(resp: requests.Response, abort: Callable[[], bool]) -> str:
             txt = _extract_output(ev.get("response") or {})
             if txt:
                 done.append(txt)
+        elif "choices" in ev:
+            chunk = _extract_output(ev)
+            if chunk:
+                deltas.append(chunk)
+    if not saw_sse and raw_lines:
+        joined = "\n".join(raw_lines).strip()
+        try:
+            payload = json.loads(joined)
+        except ValueError as exc:
+            raise ClientError(f"Model returned invalid JSON: {joined[:200]}") from exc
+        if not isinstance(payload, dict):
+            raise ClientError("Model response was not a JSON object.")
+        if "error" in payload and not payload.get("choices") and not payload.get("output"):
+            err = payload["error"]
+            msg = err.get("message") if isinstance(err, dict) else err
+            raise ClientError(f"Model error: {str(msg)[:300]}")
+        text = _extract_output(payload).strip()
+        if not text:
+            raise ClientError("Model returned an empty response.")
+        return text
     text = "".join(deltas).strip() or " ".join(done).strip()
     if not text:
         raise ClientError("Model returned an empty response.")
     return text
 
 
+_FENCE_RE = re.compile(r"^```[a-zA-Z0-9_-]*\s*\n?(.*?)\n?```$", re.DOTALL)
+
+
 def _parse_step(raw: str) -> dict[str, Any]:
     text = raw.strip()
-    if text.startswith("```"):
-        lines = text.splitlines()
-        if len(lines) >= 3:
-            text = "\n".join(lines[1:-1])
+    match = _FENCE_RE.match(text)
+    if match:
+        text = match.group(1).strip()
     try:
         data = json.loads(text)
     except ValueError as exc:

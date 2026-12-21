@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import hashlib
+import threading
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 import requests
 
-from . import ROOT
+from . import ROOT, user_data_dir
+
+_install_lock = threading.Lock()
 
 # Primary engine: Moonshine v2 Medium (MIT), run by the moonshine-voice package.
 MOONSHINE_ENGLISH = ROOT / "data" / "moonshine" / "medium-streaming-en"
@@ -59,9 +62,22 @@ def _install_set(folder: Path, base: str, files: dict[str, str]) -> bool:
 
 def install() -> bool:
     """Return True when any missing or damaged file was replaced."""
-    moonshine = _install_set(MOONSHINE_ENGLISH, _MOONSHINE_BASE, _MOONSHINE_FILES)
-    vad = _install_set(VAD_MODEL.parent, _VAD_BASE, _VAD_FILES)
-    return moonshine or vad
+    global MOONSHINE_ENGLISH, VAD_MODEL
+    with _install_lock:
+        try:
+            moonshine = _install_set(MOONSHINE_ENGLISH, _MOONSHINE_BASE, _MOONSHINE_FILES)
+            vad = _install_set(VAD_MODEL.parent, _VAD_BASE, _VAD_FILES)
+            return moonshine or vad
+        except PermissionError:
+            default_data = ROOT / "data"
+            if default_data not in MOONSHINE_ENGLISH.parents and default_data not in VAD_MODEL.parents:
+                raise
+            fallback_data = user_data_dir() / "data"
+            MOONSHINE_ENGLISH = fallback_data / "moonshine" / "medium-streaming-en"
+            VAD_MODEL = fallback_data / "silero-vad" / "silero_vad_v6.onnx"
+            moonshine = _install_set(MOONSHINE_ENGLISH, _MOONSHINE_BASE, _MOONSHINE_FILES)
+            vad = _install_set(VAD_MODEL.parent, _VAD_BASE, _VAD_FILES)
+            return moonshine or vad
 
 
 if __name__ == "__main__":

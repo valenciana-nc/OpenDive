@@ -13,9 +13,8 @@ from PyQt6.QtWidgets import QApplication, QLineEdit, QMenu, QWidget
 from .lava import animation_enabled, paint_orb, tint
 from .settings import SettingsDialog as SettingsDialog
 from .style import IconButton, icon, theme_qss
-from .win32_input import exclude_from_capture
+from .win32_input import _is_windows_gui, exclude_from_capture, focus_hwnd
 
-AURA_LOW, AURA_HIGH = QColor("#c79bff"), QColor("#b478ff")
 BANNER_TEXT = "OpenDive is using your computer  ·  Move mouse or Esc to stop"
 
 
@@ -134,8 +133,11 @@ class FloatingOrb(QWidget):
 
     def _apply_input_style(self) -> None:
         self._voice_icon()
-        self._listen.setStyleSheet("QPushButton { background: transparent; border: none; border-radius: 14px; }"
-                                  "QPushButton:hover { background: rgba(147, 121, 225, 45); }")
+        h = tint(147, 121, 225)
+        self._listen.setStyleSheet(
+            "QPushButton { background: transparent; border: none; border-radius: 14px; }"
+            f"QPushButton:hover {{ background: rgba({h.red()}, {h.green()}, {h.blue()}, 45); }}"
+        )
         self._send.set_action("Send", "up", "#ffffff")
         self._send.setStyleSheet(f"QPushButton {{ background: {tint(117, 54, 196).name()}; border: none; border-radius: 14px; }}"
                                  f"QPushButton:hover {{ background: {tint(142, 90, 216).name()}; }}")
@@ -144,7 +146,7 @@ class FloatingOrb(QWidget):
 
     def _voice_icon(self):
         if self.muted:
-            self._listen.set_action("Unmute", "mute", "#8d50dd")
+            self._listen.set_action("Unmute", "mute", tint(141, 80, 221).name())
         elif self.hands_free:
             self._listen.set_action("Stop hands-free listening", "stop", self._palette()["accent"].name())
         else:
@@ -245,9 +247,31 @@ class FloatingOrb(QWidget):
             return "chat"
         return None
 
+    def _should_animate(self) -> bool:
+        if not self.isVisible() or not animation_enabled(self):
+            return False
+        frozen = self.muted and self.state == self.IDLE and not self._attention
+        if not frozen:
+            return True
+        # Keep animating briefly while pill width/bar/pop settles, then pause to avoid idle CPU usage.
+        now = self._clock.elapsed() / 1000.0
+        settling_pill = abs(self._pill_w - self._pill_target()) >= 0.5
+        settling_fade = self._spec_t0 >= 0.0 and (now - self._spec_t0) < 0.22
+        settling_open = self._open_t0 >= 0.0 and (now - self._open_t0) < 0.26
+        return settling_pill or settling_fade or settling_open or self._pop_t0 is not None
+
+    def _sync_timer(self) -> None:
+        want = self._should_animate()
+        if want and not self._timer.isActive():
+            self._last_t = self._clock.elapsed() / 1000.0
+            self._timer.start()
+        elif not want and self._timer.isActive():
+            self._timer.stop()
+
     def _refit(self) -> None:
         """Grow or shrink the window around the orb so the pill fits, keeping the orb in place."""
         if self._chat_open:
+            self._sync_timer()
             self.update()
             return
         target_w = self._closed_width()
@@ -266,6 +290,7 @@ class FloatingOrb(QWidget):
                 if grown:
                     self._bubble_shift += origin.x() - requested
             self.move(origin)
+        self._sync_timer()
         self.update()
 
     # ----- state from the app -------------------------------------------------------------
@@ -314,6 +339,8 @@ class FloatingOrb(QWidget):
         target = (not self._chat_open) if open_state is None else bool(open_state)
         if target == self._chat_open:
             if target:
+                if _is_windows_gui():
+                    focus_hwnd(int(self.winId()))
                 self.activateWindow()
                 self._input.setFocus()
             return
@@ -322,10 +349,15 @@ class FloatingOrb(QWidget):
         self._open_from = self._pill_rect().width()
         self._open_t0 = self._clock.elapsed() / 1000.0
         self._chat_open = target
-        self.setFixedSize(self.W_OPEN if target else self._closed_width(), self.OPEN_HEIGHT if target else self.HEIGHT)
+        closed_w = self._closed_width()
+        self.setFixedSize(self.W_OPEN if target else closed_w, self.OPEN_HEIGHT if target else self.HEIGHT)
         origin = anchor - self._orb_center().toPoint()
         if not target:
             origin.setX(origin.x() - self._bar_shift)
+            self._bar_shift = 0
+            if closed_w <= self.W_CLOSED and self._bubble_shift:
+                origin.setX(origin.x() - self._bubble_shift)
+                self._bubble_shift = 0
         if self.screen():
             bounds = self.screen().availableGeometry()
             requested = origin.x()
@@ -338,10 +370,13 @@ class FloatingOrb(QWidget):
         self._listen.setVisible(target)
         if target:
             self._input.show()
+            if _is_windows_gui():
+                focus_hwnd(int(self.winId()))
             self.activateWindow()
             self._input.setFocus(Qt.FocusReason.OtherFocusReason)
         else:
             self._input.hide()
+        self._sync_timer()
         self.update()
 
     def _submit(self) -> None:
@@ -359,14 +394,24 @@ class FloatingOrb(QWidget):
             return True
         return super().eventFilter(obj, event)
 
+    def _cancel_hold(self) -> None:
+        self._hold_timer.stop()
+        if self._hold_active:
+            self._hold_active = False
+            self.voice_hold_finished.emit()
+        self._drag_offset = self._press_global = self._press_zone = None
+        self._dragging = False
+
     def showEvent(self, event) -> None:  # type: ignore[override]
         super().showEvent(event)
+        exclude_from_capture(self)
         if animation_enabled(self):
             self._last_t = self._clock.elapsed() / 1000.0
             self._pill_w = self._pill_target()
-            self._timer.start()
+            self._sync_timer()
 
     def hideEvent(self, event) -> None:  # type: ignore[override]
+        self._cancel_hold()
         self._timer.stop()
         super().hideEvent(event)
 
@@ -382,6 +427,7 @@ class FloatingOrb(QWidget):
         if zone != self._hover:
             self._hover = zone
             self.setCursor(Qt.CursorShape.PointingHandCursor if zone in ("orb", "bubble") else Qt.CursorShape.ArrowCursor)
+            self._sync_timer()
             self.update()
 
     def mousePressEvent(self, event) -> None:  # type: ignore[override]
@@ -396,6 +442,7 @@ class FloatingOrb(QWidget):
                 self._hold_timer.start()
             event.accept()
         elif event.button() == Qt.MouseButton.RightButton:
+            self._cancel_hold()
             # Anywhere on the orb or its pill opens the menu (Quit is at the bottom).
             self._show_menu(event.globalPosition().toPoint())
             event.accept()
@@ -524,6 +571,8 @@ class FloatingOrb(QWidget):
             self._paint_pill(p, rect, spec, pal, now, live)
             p.setOpacity(1.0)
         p.end()
+        if frozen:
+            self._sync_timer()
 
     def _paper(self, p: QPainter, rect: QRectF, pal: dict) -> None:
         """OpenAgent's name-tag paper: white (or raised grey), a hairline and a soft 6px shadow."""
@@ -666,31 +715,36 @@ class FloatingOrb(QWidget):
         x += self._LEAD_W.get(lead, 0.) + (6. if lead else 0.)
         fixed, _ = self._pill_layout(spec, bool(bead))
         # +2: the pill is sized to fit the text exactly; without slack, rounding elides it to "…".
-        room = max(20., rect.width() - fixed + 2.)
-        text = QFontMetricsF(font).elidedText(spec["text"], Qt.TextElideMode.ElideRight, room)
-        text_w = QFontMetricsF(font).horizontalAdvance(text)
-        box = QRectF(x, rect.top(), text_w + 1, rect.height())
-        if spec.get("shimmer") and live:
-            # A soft light sweeps across the live step.
-            shine = QLinearGradient(box.left(), 0, box.right(), 0)
-            shine.setColorAt(0, ink)
-            shine.setColorAt(1, ink)
-            pos = -.3 + 1.6 * _phase(now, 1.6)
-            for off, col in ((-.16, ink), (0., tint(167, 129, 250)), (.16, ink)):
-                if 0 < pos + off < 1:
-                    shine.setColorAt(pos + off, col)
-            p.setPen(QPen(QBrush(shine), 1))
-        else:
-            p.setPen(ink)
-        p.drawText(box, int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft), text)
-        if spec.get("dots"):
-            p.setPen(Qt.PenStyle.NoPen)
-            for i in range(3):
-                b = max(0., math.sin(math.tau * (now / 1.2 - i * .125))) if live else 0.
-                col = QColor(ink)
-                col.setAlpha(round(255 * (.5 + .5 * b)))
-                p.setBrush(col)
-                p.drawEllipse(QPointF(box.right() + 5 + i * 5, cy + 2.5 - 3 * b), 1.5, 1.5)
+        room = max(0.0, rect.width() - fixed + 2.0)
+        if room > 4.0:
+            text = QFontMetricsF(font).elidedText(spec["text"], Qt.TextElideMode.ElideRight, room)
+            text_w = min(room, QFontMetricsF(font).horizontalAdvance(text))
+            box = QRectF(x, rect.top(), text_w + 1, rect.height())
+            if spec.get("shimmer") and live:
+                # A soft light sweeps across the live step.
+                shine = QLinearGradient(box.left(), 0, box.right(), 0)
+                shine.setColorAt(0, ink)
+                shine.setColorAt(1, ink)
+                pos = -.3 + 1.6 * _phase(now, 1.6)
+                for off, col in ((-.16, ink), (0., tint(167, 129, 250)), (.16, ink)):
+                    if 0 < pos + off < 1:
+                        shine.setColorAt(pos + off, col)
+                p.setPen(QPen(QBrush(shine), 1))
+            else:
+                p.setPen(ink)
+            p.drawText(box, int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft), text)
+            if spec.get("dots"):
+                p.setPen(Qt.PenStyle.NoPen)
+                dots_limit = (rect.right() - 3 - 2 * self.BEAD_R - 4) if bead else (rect.right() - 6)
+                for i in range(3):
+                    dx = box.right() + 5 + i * 5
+                    if dx + 1.5 > dots_limit:
+                        break
+                    b = max(0., math.sin(math.tau * (now / 1.2 - i * .125))) if live else 0.
+                    col = QColor(ink)
+                    col.setAlpha(round(255 * (.5 + .5 * b)))
+                    p.setBrush(col)
+                    p.drawEllipse(QPointF(dx, cy + 2.5 - 3 * b), 1.5, 1.5)
         if bead:
             self._bead(p, QPointF(rect.right() - 3 - self.BEAD_R, cy), bead, accent)
 
@@ -735,7 +789,7 @@ class _OverlayWindow(QWidget):
             self.setAttribute(attr, True)
         if screen is not None:
             self.setGeometry(screen.geometry())
-            exclude_from_capture(self)
+        exclude_from_capture(self)
 
 
 class StatusPill(_OverlayWindow):
@@ -802,7 +856,8 @@ class _AuraWindow(_OverlayWindow):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         pulse = (1.0 - math.cos(math.tau * (self._sec % 3.6) / 3.6)) / 2.0
         d = min(84.0, max(44.0, b.height() * 0.08)) * (1.0 + 0.4 * pulse)
-        shade = QColor(*(round(a + (c - a) * pulse) for a, c in zip(AURA_LOW.getRgb()[:3], AURA_HIGH.getRgb()[:3])))
+        low, high = tint(199, 155, 255), tint(180, 120, 255)
+        shade = QColor(*(round(a + (c - a) * pulse) for a, c in zip(low.getRgb()[:3], high.getRgb()[:3])))
         for rect, s, e, op in (
             (QRectF(0, 0, b.width(), d), b.topLeft(), QPointF(0, d), 1.0),
             (QRectF(0, b.height() - d, b.width(), d), b.bottomLeft(), QPointF(0, b.height() - d), 0.8),
@@ -820,7 +875,7 @@ class _AuraWindow(_OverlayWindow):
         chip = QRectF(b.center().x() - bw / 2, b.height() - 64, bw, 34)
         fill = QLinearGradient(chip.topLeft(), chip.topRight())
         fill.setColorAt(0, QColor("#272337"))
-        fill.setColorAt(1, QColor("#473571"))
+        fill.setColorAt(1, tint(71, 53, 113))
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(fill)
         p.drawRoundedRect(chip, 17, 17)
@@ -831,10 +886,30 @@ class _AuraWindow(_OverlayWindow):
 class ComputerUseOverlay(QObject):
     def __init__(self, app: QApplication) -> None:
         super().__init__()
+        self._app = app
         self._active = False
-        self._windows = [_AuraWindow(s) for s in app.screens()]
+        self._windows: list[_AuraWindow] = []
         self._clock = QElapsedTimer()
         self._timer = QTimer(self, interval=33, timeout=self._tick)
+        self._rebuild_windows()
+        self._app.screenAdded.connect(self._on_screens_changed)
+        self._app.screenRemoved.connect(self._on_screens_changed)
+
+    def _on_screens_changed(self, *_args) -> None:
+        self._rebuild_windows()
+
+    def _rebuild_windows(self) -> None:
+        for w in self._windows:
+            w.close()
+            w.deleteLater()
+        self._windows = []
+        for s in self._app.screens():
+            w = _AuraWindow(s)
+            s.geometryChanged.connect(lambda _g, win=w, scr=s: win.setGeometry(scr.geometry()))
+            if self._active:
+                w.show()
+                w.raise_()
+            self._windows.append(w)
 
     def set_active(self, active: bool) -> None:
         self._active = bool(active)
@@ -856,6 +931,11 @@ class ComputerUseOverlay(QObject):
 
     def close(self) -> None:
         self.set_active(False)
+        for sig in (self._app.screenAdded, self._app.screenRemoved):
+            try:
+                sig.disconnect(self._on_screens_changed)
+            except TypeError:
+                pass
         for w in self._windows:
             w.close()
             w.deleteLater()
@@ -868,8 +948,16 @@ class _PointerWindow(_OverlayWindow):
         self._pt: QPointF | None = None
 
     def show_physical(self, x: float, y: float) -> None:
-        g, dpr = self._screen.geometry(), max(0.5, float(self._screen.devicePixelRatio() or 1.0))
-        native = QRect(round(g.x() * dpr), round(g.y() * dpr), round(g.width() * dpr), round(g.height() * dpr))
+        try:
+            g = self._screen.geometry()
+            dpr = max(0.5, float(self._screen.devicePixelRatio() or 1.0))
+        except RuntimeError:
+            self._pt = None
+            self.hide()
+            return
+        # On Qt6 Windows QPA, screen.geometry().topLeft() is already in unscaled virtual desktop coordinates
+        # while width/height are scaled by 1/dpr.
+        native = QRect(g.x(), g.y(), round(g.width() * dpr), round(g.height() * dpr))
         if not native.contains(int(x), int(y)):
             self._pt = None
             self.hide()
@@ -886,8 +974,9 @@ class _PointerWindow(_OverlayWindow):
         p, x, y = QPainter(self), self._pt.x(), self._pt.y()
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         halo = QRadialGradient(QPointF(x + 5, y + 6), 34)
+        hc = tint(199, 155, 255)
         for pos, alpha in ((0.0, 110), (0.5, 40), (1.0, 0)):
-            halo.setColorAt(pos, QColor(199, 155, 255, alpha))
+            halo.setColorAt(pos, QColor(hc.red(), hc.green(), hc.blue(), alpha))
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(halo)
         p.drawEllipse(QPointF(x + 5, y + 6), 34, 34)
@@ -903,12 +992,29 @@ class _PointerWindow(_OverlayWindow):
 class GhostCursor(QObject):
     def __init__(self, app: QApplication) -> None:
         super().__init__()
-        self._windows = [_PointerWindow(s) for s in app.screens()]
+        self._app = app
+        self._windows: list[_PointerWindow] = []
         self._cur: QPointF | None = None
         self._src, self._dst = QPointF(), QPointF()
         self._clock = QElapsedTimer()
         self._ease = QEasingCurve(QEasingCurve.Type.OutCubic)
         self._timer = QTimer(self, interval=16, timeout=self._tick)
+        self._rebuild_windows()
+        self._app.screenAdded.connect(self._on_screens_changed)
+        self._app.screenRemoved.connect(self._on_screens_changed)
+
+    def _on_screens_changed(self, *_args) -> None:
+        self._rebuild_windows()
+
+    def _rebuild_windows(self) -> None:
+        for w in self._windows:
+            w.close()
+            w.deleteLater()
+        self._windows = []
+        for s in self._app.screens():
+            w = _PointerWindow(s)
+            s.geometryChanged.connect(lambda _g, win=w, scr=s: win.setGeometry(scr.geometry()))
+            self._windows.append(w)
 
     def move_to(self, x: int, y: int) -> None:
         dst = QPointF(float(x), float(y))
@@ -940,6 +1046,11 @@ class GhostCursor(QObject):
 
     def close(self) -> None:
         self.clear()
+        for sig in (self._app.screenAdded, self._app.screenRemoved):
+            try:
+                sig.disconnect(self._on_screens_changed)
+            except TypeError:
+                pass
         for w in self._windows:
             w.close()
             w.deleteLater()

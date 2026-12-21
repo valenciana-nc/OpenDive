@@ -190,6 +190,8 @@ class Detector:
         event = json.loads(raw)
         if event["type"] == "session.update":
             self.events.append({"type": "session.updated"})
+        elif event["type"] == "conversation.item.delete":
+            return
         elif event["type"] == "conversation.item.create":
             self.result = self.decide("", base64.b64decode(event["item"]["content"][1]["image_url"].split(",")[1]))
         else:
@@ -216,3 +218,7 @@ if __name__ == "__main__":
     finally:
         gui.SendMessage(demo.hwnd, con.WM_CLOSE, 0, 0)
         demo.thread.join(2)
+        try:
+            demo.desktop.CloseDesktop()
+        except Exception:
+            pass

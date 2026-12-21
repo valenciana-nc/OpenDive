@@ -16,7 +16,7 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 
-from opendive import DEFAULT_MODEL, auth, capture, safety, voice, win32_input
+from opendive import DEFAULT_MODEL, auth, capture, safety, save_env, voice, win32_input
 from opendive.agent import SkydiveAgent, quick_launch
 from opendive.client import STEP_SCHEMA, CancelledError, ClientError, CodexClient, _parse_step, _read_sse_text
 
@@ -87,6 +87,56 @@ class AuthTests(unittest.TestCase):
                 auth.sign_out()
                 self.assertFalse(store.exists())
 
+    def test_sign_out_blocks_codex_cli_fallback_until_next_login(self) -> None:
+        id_tok = _fake_jwt({"email": "dev@example.com", "https://api.openai.com/auth": {"chatgpt_account_id": "acct_1"}})
+        acc_tok = _fake_jwt({"exp": time.time() + 7200})
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp) / "auth.dpapi"
+            codex = Path(tmp) / "codex_auth.json"
+            codex.write_text(json.dumps({"tokens": {"access_token": acc_tok, "refresh_token": "r", "id_token": id_tok}}))
+            with (
+                patch.object(auth, "TOKEN_STORE_PATH", store),
+                patch.object(auth, "CODEX_AUTH_PATH", codex),
+                patch.object(auth.keyring, "get_password", return_value=None),
+                patch.object(auth.keyring, "delete_password"),
+            ):
+                self.assertIsNotNone(auth.load_tokens())
+                auth.sign_out()
+                self.assertIsNone(auth.load_tokens())
+                self.assertFalse(auth.is_signed_in())
+                auth.save_tokens(auth.TokenSet(acc_tok, "r", id_tok, time.time() + 7200, "acct_1"))
+                self.assertTrue(auth.is_signed_in())
+
+    def test_refresh_preserves_id_token_and_account_id_when_omitted(self) -> None:
+        id_tok = _fake_jwt({"email": "keep@example.com", "https://api.openai.com/auth": {"chatgpt_account_id": "acct_keep"}})
+        old = auth.TokenSet("old", "ref1", id_tok, time.time() - 10, "acct_keep")
+        resp = MagicMock(status_code=200)
+        resp.json.return_value = {"access_token": "new_tok", "refresh_token": "ref2", "expires_in": 3600}
+        saved = []
+        with (
+            patch.object(auth, "load_tokens", return_value=old),
+            patch.object(auth, "save_tokens", side_effect=saved.append),
+            patch("opendive.auth.requests.post", return_value=resp),
+        ):
+            tok, acct = auth.get_credentials()
+        self.assertEqual(tok, "new_tok")
+        self.assertEqual(acct, "acct_keep")
+        self.assertEqual(saved[0].id_token, id_tok)
+        self.assertEqual(saved[0].account_id, "acct_keep")
+
+    def test_save_env_sanitizes_newlines_and_deduplicates_keys(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env_path = Path(tmp) / ".env"
+            env_path.write_text("FOO=old1\nBAR=keep\nFOO=old2\n", encoding="utf-8")
+            with patch.dict(os.environ, {}, clear=False):
+                save_env({"FOO": "new_val", "INJ": "line1\nEVIL=1\r"}, path=env_path)
+            lines = env_path.read_text(encoding="utf-8").splitlines()
+            self.assertEqual([ln for ln in lines if ln.startswith("FOO=")], ["FOO=new_val"])
+            self.assertIn("INJ=line1EVIL=1", lines)
+            self.assertNotIn("EVIL=1", lines)
+            with self.assertRaises(ValueError):
+                save_env({"BAD=KEY": "1"}, path=env_path)
+
 
 class CaptureTests(unittest.TestCase):
     def test_frame_to_screen_respects_origin_and_scale(self) -> None:
@@ -103,6 +153,13 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual(p0.shape, (64, 96, 3))
         self.assertEqual(capture.frame_diff(p0, p0), 0.0)
         self.assertAlmostEqual(capture.frame_diff(p0, p1), 1.0, places=3)
+
+    def test_frame_to_screen_clamps_physical_bounds(self) -> None:
+        probe = np.zeros((64, 96, 3), dtype=np.uint8)
+        frame = capture.Frame(b"jpg", 1280, 720, origin_x=1920, origin_y=0, scale=1280 / 1920, probe=probe,
+                              phys_width=1920, phys_height=1080)
+        self.assertEqual(frame.to_screen(0, 0), (1920, 0))
+        self.assertEqual(frame.to_screen(1000, 1000), (1920 + 1919, 1079))
 
     def test_pick_monitor_selects_second_display_or_virtual_fallback(self) -> None:
         mons = [
@@ -166,6 +223,45 @@ class Win32InputAndSafetyTests(unittest.TestCase):
         self.assertTrue(safety.check_action({"kind": "key", "keys": ["delete"]}, "Explorer"))
         self.assertTrue(safety.check_action({"kind": "open", "text": "file:///C:/Windows"}))
         self.assertEqual(safety.check_action({"kind": "open", "text": "https://example.com"}), "")
+        # Regression checks: terminal newline type bypass, shell/script/UNC open bypass
+        self.assertTrue(safety.check_action({"kind": "type", "text": "dir\n", "label": "run"}, "Windows PowerShell"))
+        self.assertEqual(safety.check_action({"kind": "type", "text": "dir\n", "label": "run"}, "Notepad"), "")
+        self.assertTrue(safety.check_action({"kind": "open", "text": "powershell -EncodedCommand AAA"}))
+        self.assertTrue(safety.check_action({"kind": "open", "text": "cmd /c whoami"}))
+        self.assertTrue(safety.check_action({"kind": "open", "text": "setup.ps1"}))
+        self.assertTrue(safety.check_action({"kind": "open", "text": r"\\server\share\run.exe"}))
+
+    def test_launch_strips_quotes_and_resolves_app_paths(self) -> None:
+        with patch("opendive.win32_input.subprocess.Popen") as popen:
+            win32_input.launch('"C:\\Program Files\\App\\app.exe" --flag')
+            self.assertEqual(popen.call_args.args[0], ["C:\\Program Files\\App\\app.exe", "--flag"])
+        with (
+            patch("opendive.win32_input.subprocess.Popen", side_effect=[FileNotFoundError(), MagicMock()]) as popen,
+            patch.object(win32_input, "_resolve_app_path", return_value=r"C:\Program Files\Chrome\chrome.exe"),
+        ):
+            win32_input.launch("chrome")
+            self.assertEqual(popen.call_count, 2)
+            self.assertEqual(popen.call_args_list[1].args[0], [r"C:\Program Files\Chrome\chrome.exe"])
+
+    def test_scroll_zero_sends_no_wheel_and_extended_keys_set_flag(self) -> None:
+        if sys.platform != "win32":
+            return
+        sent = []
+        with patch.object(win32_input, "_send", side_effect=lambda *ev: sent.extend(ev)):
+            win32_input.scroll(10, 20, 0)
+        # Only move event, no wheel event
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0].union.mi.mouseData, 0)
+
+        sent.clear()
+        with patch.object(win32_input, "_send", side_effect=lambda *ev: sent.extend(ev)):
+            win32_input.press_keys(["ctrl", "plus"])
+            win32_input.press_keys(["left"])
+        # 'left' arrow (0x25) must carry KEYEVENTF_EXTENDEDKEY
+        left_events = [e for e in sent if e.union.ki.wVk == 0x25]
+        self.assertEqual(len(left_events), 2)
+        self.assertTrue(left_events[0].union.ki.dwFlags & win32_input._KEYEVENTF_EXTENDEDKEY)
+        self.assertTrue(left_events[1].union.ki.dwFlags & win32_input._KEYEVENTF_EXTENDEDKEY)
 
 
 class ClientTests(unittest.TestCase):
@@ -250,6 +346,59 @@ class ClientTests(unittest.TestCase):
             res = client.decide("hello", b"jpg")
         self.assertEqual(res["say"], "From custom API.")
         self.assertEqual(session.post.call_args.args[0], "https://api.example.com/v1/chat/completions")
+
+    def test_custom_api_handles_multiline_json_and_validates_base_url(self) -> None:
+        ok = MagicMock(status_code=200)
+        ok.__enter__.return_value = ok
+        step = json.dumps({"kind": "answer", "say": "Pretty JSON.", "actions": []})
+        pretty = json.dumps({"choices": [{"message": {"content": step}}]}, indent=2)
+        ok.iter_lines.return_value = iter(pretty.splitlines())
+        session = MagicMock()
+        session.post.return_value = ok
+        env_patch = {
+            "OPENAI_API_KEY": "sk-custom",
+            "OPENDIVE_API_BASE_URL": "https://api.example.com/v1/chat/completions",
+            "OPENDIVE_USE_API_KEY": "1",
+            "OPENDIVE_MODEL": "custom-model",
+        }
+        with patch.dict("os.environ", env_patch, clear=True):
+            client = CodexClient(session=session)
+            res = client.decide("hello", b"jpg")
+        self.assertEqual(res["say"], "Pretty JSON.")
+        self.assertEqual(session.post.call_args.args[0], "https://api.example.com/v1/chat/completions")
+
+        bad_env = dict(env_patch, OPENDIVE_API_BASE_URL="http://insecure.example.com/v1")
+        with patch.dict("os.environ", bad_env, clear=True):
+            client = CodexClient(session=session)
+            with self.assertRaises(ClientError):
+                client.decide("hello", b"jpg")
+
+    def test_client_survives_tier_and_reasoning_strip_plus_401_refresh(self) -> None:
+        r1 = MagicMock(status_code=400, text='{"error":"unsupported service_tier"}')
+        r1.__enter__.return_value = r1
+        r2 = MagicMock(status_code=400, text='{"error":"unsupported reasoning"}')
+        r2.__enter__.return_value = r2
+        r3 = MagicMock(status_code=401, text="expired")
+        r3.__enter__.return_value = r3
+        r4 = MagicMock(status_code=200)
+        r4.__enter__.return_value = r4
+        step = json.dumps({"kind": "done", "say": "Recovered.", "actions": []})
+        r4.iter_lines.return_value = iter([f"data: {json.dumps({'type': 'response.output_text.delta', 'delta': step})}"])
+        session = MagicMock()
+        session.post.side_effect = [r1, r2, r3, r4]
+        client = CodexClient(fast=True, session=session)
+        with patch.object(auth, "get_credentials", return_value=("tok", None)):
+            res = client.decide("hi", b"jpg")
+        self.assertEqual(res["say"], "Recovered.")
+        self.assertEqual(session.post.call_count, 4)
+
+    def test_parse_step_strips_compact_code_fences_and_sse_error_surfaces(self) -> None:
+        parsed = _parse_step('```json\n{"kind": "done", "say": "OK", "actions": []}```')
+        self.assertEqual(parsed["kind"], "done")
+        resp = MagicMock()
+        resp.iter_lines.return_value = iter([f"data: {json.dumps({'type': 'error', 'error': {'message': 'quota exceeded'}})}".encode()])
+        with self.assertRaisesRegex(ClientError, "quota exceeded"):
+            _read_sse_text(resp, lambda: False)
 
 
 class _FakeDriver:
@@ -453,6 +602,45 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(report.status, "stopped")
         self.assertLessEqual(report.steps, 4)
 
+    def test_exec_one_handles_null_coords_invalid_drag_and_scroll_signatures(self) -> None:
+        client = MagicMock()
+        client.decide.side_effect = [
+            {"kind": "act", "say": "Scroll down", "actions": [{"kind": "scroll", "x": 500, "y": 500, "amount": 360}]},
+            {"kind": "act", "say": "Scroll up", "actions": [{"kind": "scroll", "x": 500, "y": 500, "amount": -360}]},
+            {"kind": "act", "say": "Bad coords", "actions": [
+                {"kind": "click", "x": None, "y": None},
+                {"kind": "drag", "x": 100, "y": 100, "x2": -1, "y2": -1},
+                {"kind": "scroll", "x": 100, "y": 100, "amount": 0},
+            ]},
+            {"kind": "done", "say": "Finished.", "actions": []},
+        ]
+        driver = _FakeDriver()
+        agent = SkydiveAgent(client=client, capture=_FakeCapture(changing=False), driver=driver, max_steps=10)
+        report = agent.run("Test scrolls and invalid actions")
+        self.assertTrue(report.ok)
+        self.assertEqual(report.actions, 2)
+        self.assertEqual(driver.calls, [("scroll", 500, 500, 360), ("scroll", 500, 500, -360)])
+
+    def test_batch_updates_focus_hwnd_and_keeps_mouse_takeover_across_type(self) -> None:
+        client = MagicMock()
+        client.decide.side_effect = [
+            {
+                "kind": "act", "say": "Open and type",
+                "actions": [
+                    {"kind": "open", "text": "notepad", "label": "Open Notepad"},
+                    {"kind": "type", "x": -1, "y": -1, "text": "hello", "label": "Type"},
+                ],
+            },
+            {"kind": "done", "say": "Done.", "actions": []},
+        ]
+        driver = _FakeDriver()
+        agent = SkydiveAgent(client=client, capture=_FakeCapture(), driver=driver)
+        report = agent.run("Open notepad and type")
+        self.assertTrue(report.ok)
+        # After launch incremented hwnd from 42 to 43, focus_hwnd must target 43 (not stale 42)
+        self.assertIn(("focus", 43), driver.calls)
+        self.assertNotIn(("focus", 42), driver.calls)
+
 
 class VoiceTests(unittest.TestCase):
     def test_silence_and_clicks_do_not_trigger_commands(self) -> None:
@@ -546,6 +734,44 @@ class VoiceTests(unittest.TestCase):
         called = []
         voice.Speaker().speak("   ", on_done=lambda: called.append(True))
         self.assertEqual(called, [True])
+
+    def test_custom_provider_key_not_sent_to_openai_and_tts_falls_back_to_sapi(self) -> None:
+        speech = (np.sin(np.arange(voice.SAMPLE_RATE) / 8) * 8000).astype(np.int16)
+        wav = voice.pcm16_to_wav(speech.tobytes())
+        custom_env = {"OPENAI_API_KEY": "sk-openrouter", "OPENDIVE_API_BASE_URL": "https://openrouter.ai/api/v1"}
+        with (
+            patch.dict(os.environ, custom_env, clear=False),
+            patch.object(voice, "_vad_session", None),
+            patch.object(voice, "_transcribe_moonshine", side_effect=OSError("missing")),
+            patch.object(voice, "_transcribe_windows_sapi", return_value="local fallback") as sapi_stt,
+            patch("opendive.voice.requests.post") as post,
+        ):
+            self.assertEqual(voice.transcribe_wav(wav), "local fallback")
+            post.assert_not_called()
+            sapi_stt.assert_called_once()
+
+        # When OpenAI TTS returns 401 on an OpenAI key, Speaker must fall back to Windows SAPI
+        sp = voice.Speaker()
+        bad = MagicMock(status_code=401)
+        with (
+            patch.dict(os.environ, {"OPENAI_API_KEY": "sk-openai", "OPENDIVE_API_BASE_URL": ""}, clear=False),
+            patch.object(voice, "sd", MagicMock()),
+            patch("opendive.voice.requests.post", return_value=bad),
+            patch.object(sp, "_speak_sapi") as sapi_tts,
+        ):
+            sp._run(1, threading.Event(), "hello", None)
+            sapi_tts.assert_called_once()
+
+    def test_wav_decoder_handles_unsigned_8bit_and_24bit_pcm(self) -> None:
+        # 8-bit unsigned silence is 128 -> 0.0
+        arr8 = voice._decode_pcm_float32(bytes([128, 255, 0]), 1, 1)
+        self.assertAlmostEqual(float(arr8[0]), 0.0, places=4)
+        self.assertGreater(float(arr8[1]), 0.9)
+        self.assertLess(float(arr8[2]), -0.9)
+        # 24-bit signed zero and max positive
+        arr24 = voice._decode_pcm_float32(b"\x00\x00\x00\xff\xff\x7f", 3, 1)
+        self.assertAlmostEqual(float(arr24[0]), 0.0, places=4)
+        self.assertGreater(float(arr24[1]), 0.99)
 
 
 if __name__ == "__main__":

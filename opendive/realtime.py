@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import time
 import uuid
 from collections import deque
@@ -95,9 +96,14 @@ class RealtimeSession:
         if self.model not in LIVE_MODELS:
             raise Unavailable("Unsupported live model. Choose " + " or ".join(sorted(LIVE_MODELS)) + ".")
         self.check = check
-        self.key = client._api_key
+        self.key = (client._api_key or "").strip()
+        try:
+            self.key.encode("ascii")
+        except UnicodeEncodeError as exc:
+            raise Unavailable("Invalid OpenAI API key format.") from exc
         self.run_id = uuid.uuid4().hex
         self.socket = None
+        self._item_ids: deque[str] = deque()
 
     def _event(self, name: str, deadline: float):
         while time.monotonic() < deadline:
@@ -126,10 +132,11 @@ class RealtimeSession:
 
     def decide(self, goal, sample, note, fresh):
         metadata = {"run": self.run_id, "frame": str(sample.version)}
+        item_id = f"f{sample.version}_{uuid.uuid4().hex[:12]}"
         image = "data:image/jpeg;base64," + base64.b64encode(sample.jpeg).decode("ascii")
         message = json.dumps({
             "type": "conversation.item.create",
-            "item": {"type": "message", "role": "user", "content": [
+            "item": {"id": item_id, "type": "message", "role": "user", "content": [
                 {"type": "input_text", "text": f"Goal: {goal}\nPrevious result: {note}\nFrame {sample.version}"},
                 {"type": "input_image", "image_url": image},
             ]},
@@ -137,7 +144,12 @@ class RealtimeSession:
         if not fresh():
             return None
         self.check()
+        # Keep conversation image history bounded so long runs do not blow past context limits.
+        while len(self._item_ids) >= 2:
+            old_id = self._item_ids.popleft()
+            self.socket.send(json.dumps({"type": "conversation.item.delete", "item_id": old_id}))
         self.socket.send(message)
+        self._item_ids.append(item_id)
         self.check()
         self.socket.send(json.dumps({"type": "response.create", "response": {"metadata": metadata}}))
         deadline = time.monotonic() + 12
@@ -162,9 +174,16 @@ class RealtimeSession:
             self.socket.close()
 
 
+_FENCE_RE = re.compile(r"^```[a-zA-Z0-9_-]*\s*\n?(.*?)\n?```$", re.DOTALL)
+
+
 def parse_decision(text: str) -> dict:
     """Realtime text is untrusted. Never forward arbitrary model dictionaries to SendInput."""
-    decision = json.loads(text)
+    cleaned = (text or "").strip()
+    match = _FENCE_RE.match(cleaned)
+    if match:
+        cleaned = match.group(1).strip()
+    decision = json.loads(cleaned)
     if not isinstance(decision, dict) or not isinstance(decision.get("say"), str):
         raise ValueError
     actions = decision["actions"]

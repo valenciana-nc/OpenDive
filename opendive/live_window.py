@@ -195,7 +195,10 @@ def _capture_worker(pipe, target: Window, edge: int) -> None:
     except (EOFError, BrokenPipeError, ConnectionResetError):
         pass
     except Exception as exc:
-        pipe.send(str(exc) if isinstance(exc, ScopeError) else "Window capture failed.")
+        try:
+            pipe.send(str(exc) if isinstance(exc, ScopeError) else "Window capture failed.")
+        except (EOFError, BrokenPipeError, OSError):
+            pass
     finally:
         pipe.close()
 
