@@ -1,4 +1,12 @@
-"""Animated, refracting glass for the floating desktop orb."""
+"""The floating desktop orb: violet smoke drifting inside a frosted glass ball.
+
+The smoke is domain-warped Perlin noise sampled on a turning sphere and mapped through
+white, lilac, violet and indigo, with a pink plume. A frosted shell fades the colour into
+white towards the rim and the lit top. One turn per 12 s of flow keeps the loop seamless.
+
+The smoke is soft, so it is computed on a small grid and scaled up; only the rim and
+the edge are drawn at full resolution. That keeps a frame around a few milliseconds.
+"""
 
 from __future__ import annotations
 
@@ -8,34 +16,25 @@ from functools import lru_cache
 import numpy as np
 from PyQt6.QtWidgets import QStyle, QWidget
 from PyQt6.QtCore import QPointF, QRectF, Qt
-from PyQt6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen, QPixmap, QRadialGradient
+from PyQt6.QtGui import QColor, QImage, QPainter, QPixmap, QRadialGradient
 
 from . import ROOT
 
+_SMOKE_GRID = 48
 
-@lru_cache(maxsize=1)
-def _mark() -> QPixmap:
-    return QPixmap(str(ROOT / "assets" / "opendive_mark_white.png"))
+_P = np.random.default_rng(5).permutation(256).astype(np.int32)
+_P = np.concatenate([_P, _P])
+_H = _P % 12
+_G = np.array([[1, 1, 0], [-1, 1, 0], [1, -1, 0], [-1, -1, 0], [1, 0, 1], [-1, 0, 1],
+               [1, 0, -1], [-1, 0, -1], [0, 1, 1], [0, -1, 1], [0, 1, -1], [0, -1, -1]], np.float32)
+_GX, _GY, _GZ = _G[:, 0].copy(), _G[:, 1].copy(), _G[:, 2].copy()
 
-
-@lru_cache(maxsize=4)
-def _lens(size: int):
-    """Precompute the lens distortion, reflected light and specular highlights."""
-    axis = (np.arange(size, dtype=np.float32) + 0.5) * (2 / size) - 1
-    x, y = np.meshgrid(axis, axis)
-    radius = np.hypot(x, y)
-    z = np.sqrt(np.maximum(0, 1 - radius**2))
-    refract = 1.52 - 0.62 * z
-    rim = np.exp(-(((radius - 0.97) / 0.025) ** 2))
-    light = 0.78 + 0.21 * z - 0.09 * y - 0.21 * np.exp(-(((radius - 0.87) / 0.12) ** 2))
-    shine = 0.8 * np.exp(-((x + 0.39) ** 2 / 0.051 + (y + 0.67) ** 2 / 0.016))
-    sheen = np.exp(-(((radius - 0.91) / 0.042) ** 2)) * np.maximum(0, -0.62 * x - 0.84 * y) ** 5
-    glow = np.exp(-(((radius - 0.83) / 0.14) ** 2)) * np.maximum(0, 0.4 * x + 0.92 * y) ** 4
-    glints = (shine + 0.75 * sheen + 0.76 * rim + 0.22 * (1 - z) ** 3)[:, :, None] * np.array(
-        [255, 247, 255], np.float32
-    )
-    glints += glow[:, :, None] * np.array([130, 94, 162], np.float32)
-    return x * refract, y * refract, light[:, :, None], glints
+_MILK = np.array([248, 246, 255], np.float32)
+_LIGHT = np.array([204, 184, 255], np.float32)
+_MID = np.array([132, 84, 246], np.float32)
+_DEEP = np.array([72, 46, 224], np.float32)
+_PLUME = np.array([244, 118, 214], np.float32)
+_GLOW = (128, 88, 246)
 
 
 # Orb color presets: degrees of hue rotation applied to the original violet liquid.
@@ -71,50 +70,160 @@ def tint(r: int, g: int, b: int, a: int = 255, *, name: str | None = None) -> QC
     return QColor(*(int(v) for v in np.clip(rgb, 0, 255)), a)
 
 
-@lru_cache(maxsize=8)
-def _colors(name: str) -> np.ndarray:
-    return np.clip(_COLORS @ _hue_matrix(ORB_COLORS[name]).T, 0, 255).astype(np.float32)
+@lru_cache(maxsize=1)
+def _mark() -> QPixmap:
+    return QPixmap(str(ROOT / "assets" / "opendive_mark_white.png"))
 
 
-def _spectrum():
-    # Violet pools, lavender edges and a white reflection on the liquid.
-    stops = [
-        (0, (54, 14, 111)),
-        (0.19, (73, 23, 149)),
-        (0.34, (126, 60, 226)),
-        (0.405, (174, 126, 253)),
-        (0.429, (224, 204, 255)),
-        (0.46, (159, 85, 251)),
-        (0.53, (87, 17, 178)),
-        (0.62, (124, 43, 221)),
-        (0.745, (172, 105, 253)),
-        (0.787, (243, 235, 255)),
-        (0.813, (211, 175, 255)),
-        (0.90, (171, 104, 252)),
-        (1, (131, 56, 216)),
-    ]
-    positions, colors = zip(*stops)
-    return np.stack([np.interp(np.linspace(0, 1, 1024), positions, c) for c in zip(*colors)], axis=1).astype(np.float32)
+def _fade(f):
+    return f * f * f * (f * (f * 6 - 15) + 10)
 
 
-_COLORS = _spectrum()
+def _perlin(x, y, z):
+    x0, y0, z0 = np.floor(x), np.floor(y), np.floor(z)
+    fx, fy, fz = x - x0, y - y0, z - z0
+    xi, yi, zi = x0.astype(np.int32) & 255, y0.astype(np.int32) & 255, z0.astype(np.int32) & 255
+    u, v, w = _fade(fx), _fade(fy), _fade(fz)
+    a, b = _P[xi] + yi, _P[xi + 1] + yi
+    aa, ab, ba, bb = _P[a] + zi, _P[a + 1] + zi, _P[b] + zi, _P[b + 1] + zi
+
+    def dot(h, dx, dy, dz):
+        g = _H[h]
+        return _GX[g] * (fx - dx) + _GY[g] * (fy - dy) + _GZ[g] * (fz - dz)
+
+    x00 = dot(aa, 0, 0, 0)
+    x00 = x00 + u * (dot(ba, 1, 0, 0) - x00)
+    x10 = dot(ab, 0, 1, 0)
+    x10 = x10 + u * (dot(bb, 1, 1, 0) - x10)
+    x01 = dot(aa + 1, 0, 0, 1)
+    x01 = x01 + u * (dot(ba + 1, 1, 0, 1) - x01)
+    x11 = dot(ab + 1, 0, 1, 1)
+    x11 = x11 + u * (dot(bb + 1, 1, 1, 1) - x11)
+    near = x00 + v * (x10 - x00)
+    return near + w * (x01 + v * (x11 - x01) - near)
 
 
-def _liquid(size: int, t: float, energy: float) -> QImage:
-    x, y, light, reflections = _lens(size)
-    # Two nested currents shear the pools in opposite directions behind the lens.
-    u = x + 0.32 * np.sin(3.2 * y + t + 1.2 * np.cos(2 * x - t)) + 0.1 * np.cos(4 * y - 2 * t)
-    v = y + 0.38 * np.cos(2.6 * x - t + 1.4 * np.sin(2.2 * y + t)) + 0.11 * np.sin(5 * u + t)
-    field = 0.49 + 0.24 * np.sin(3.6 * v + 2.3 * u + 2 * t) + 0.19 * np.cos(4.7 * u - 1.9 * v - t)
-    field += 0.095 * np.sin(6.2 * v - 3 * u + t) + 0.07 * y + 0.055 * energy
-    rgb = _colors(_orb_color)[np.clip(field * 1023, 0, 1023).astype(np.int32)] * light + reflections
-    pixels = np.minimum(rgb, 255).astype(np.uint8)
-    return QImage(pixels.data, size, size, pixels.strides[0], QImage.Format.Format_RGB888).copy()
+def _fbm(x, y, z):
+    """Two soft octaves, each turned so their grids never line up."""
+    total = 0.6 * _perlin(x, y, z)
+    return total + 0.18 * _perlin(2.0 * (0.8 * x - 0.6 * z), 2.0 * y + 1.7, 2.0 * (0.6 * x + 0.8 * z))
+
+
+def _smooth(e0, e1, x):
+    k = np.clip((x - e0) / (e1 - e0), 0, 1)
+    return k * k * (3 - 2 * k)
+
+
+def _mix(a, b, k):
+    k = k[..., None] if np.ndim(k) else k
+    return a * (1 - k) + b * k
+
+
+@lru_cache(maxsize=4)
+def _sphere(size: int):
+    axis = (np.arange(size, dtype=np.float32) + 0.5) * (2 / size) - 1
+    sx, sy = np.meshgrid(axis, axis)
+    r = np.hypot(sx, sy)
+    z = np.sqrt(np.maximum(0, 1 - r**2))
+    return sx, sy, r, z
+
+
+def _turn(sx, z, angle):
+    ca, sa = math.cos(angle), math.sin(angle)
+    return sx * ca + z * sa, -sx * sa + z * ca
+
+
+def _smoke(t: float, energy: float, muted: bool) -> QImage:
+    """The ball's colour on a small grid: smoke inside, frosted white towards the shell."""
+    sx, sy, _, z = _sphere(_SMOKE_GRID)
+    # Sample a little inside the shell, so the smoke sits in the ball rather than on it.
+    depth = 0.75 * z
+    px, pz = _turn(sx, depth, t)
+    churn = 0.6 + 0.5 * energy
+    w1 = _perlin(px * 0.7 + 0.5 * math.cos(t), sy * 0.7 + 0.5 * math.sin(t), pz * 0.7)
+    w2 = _perlin(px * 0.7 + 5.2, sy * 0.7 + 1.3 + 0.5 * math.cos(2 * t), pz * 0.7 + 0.5 * math.sin(2 * t))
+    smoke = 0.5 + 1.05 * _fbm(px * 0.85 + churn * w1, sy * 0.85 + churn * w2, pz * 0.85 + 2.4)
+    qx, qz = _turn(sx, depth, -t)
+    plume = 0.5 + 1.05 * _fbm(qx * 0.75 + 7.3 + 0.5 * w2, sy * 0.75 - 2.1, qz * 0.75 + 1.9)
+
+    # White where the smoke thins, through lilac and violet, to indigo where it is dense.
+    col = _mix(_MILK, _LIGHT, _smooth(0.15, 0.45, smoke))
+    col = _mix(col, _MID, _smooth(0.32, 0.7, smoke))
+    col = _mix(col, _DEEP, 0.85 * _smooth(0.55, 0.95, smoke))
+    col = _mix(col, _PLUME, 0.85 * _smooth(0.45, 0.85, plume) * (1 - 0.5 * _smooth(0.6, 0.95, smoke)))
+    if energy:
+        col = _mix(col, col * 1.12, energy)
+
+    col = col @ _hue_matrix(ORB_COLORS[_orb_color]).T
+
+    # Frosted shell: colour scatters into white towards the rim and the lit top.
+    top = _smooth(0.1, -0.95, sy) * (0.55 + 0.45 * z)
+    frost = np.clip(0.05 + 0.86 * (1 - z) ** 1.7 + 0.5 * top - 0.12 * energy, 0, 0.94)
+    rgb = _mix(col, _MILK, frost) * (1 - 0.07 * _smooth(0.15, 1.0, sy)[..., None])
+    if muted:
+        rgb = rgb.mean(axis=2, keepdims=True).repeat(3, axis=2) * 0.9
+    pixels = np.ascontiguousarray(np.clip(rgb, 0, 255).astype(np.uint8))
+    return QImage(pixels.data, _SMOKE_GRID, _SMOKE_GRID, pixels.strides[0], QImage.Format.Format_RGB888).copy()
+
+
+@lru_cache(maxsize=4)
+def _shell(size: int) -> tuple[QImage, QImage]:
+    """Full-resolution pieces: a bright soft lip at the rim, and the ball's antialiased edge."""
+    _, _, r, _ = _sphere(size)
+    rgba = np.full((size, size, 4), 255, np.uint8)
+    rgba[..., 3] = np.exp(-(((r - 0.965) / 0.035) ** 2)) * 0.45 * 255
+    lip = QImage(rgba.data, size, size, size * 4, QImage.Format.Format_RGBA8888).copy()
+    rgba[..., 3] = np.clip((1 - r) * size / 2 + 0.5, 0, 1) * 255
+    edge = QImage(rgba.data, size, size, size * 4, QImage.Format.Format_RGBA8888).copy()
+    return lip, edge
+
+
+def _ball(size: int, t: float, energy: float, muted: bool) -> QImage:
+    lip, edge = _shell(size)
+    out = QImage(size, size, QImage.Format.Format_ARGB32_Premultiplied)
+    out.fill(Qt.GlobalColor.transparent)
+    q = QPainter(out)
+    q.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+    q.drawImage(QRectF(0, 0, size, size), _smoke(t, energy, muted))
+    q.drawImage(0, 0, lip)
+    q.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
+    q.drawImage(0, 0, edge)
+    q.end()
+    return out
+
+
+def _blur(a, radius, passes=3):
+    """Box blur three times along each axis, which is close to a Gaussian."""
+    k = 2 * radius + 1
+    for axis in (0, 1):
+        for _ in range(passes):
+            widths = [(0, 0), (0, 0)]
+            widths[axis] = (radius + 1, radius)
+            c = np.cumsum(np.pad(a, widths, mode="edge"), axis=axis, dtype=np.float32)
+            n = c.shape[axis]
+            a = (np.take(c, range(k, n), axis=axis) - np.take(c, range(0, n - k), axis=axis)) / k
+    return a
+
+
+@lru_cache(maxsize=2)
+def _mark_shadow(rgb: tuple) -> QImage:
+    """A soft, blurred copy of the arrow, padded by a quarter of its size on each side."""
+    src = _mark().toImage().convertToFormat(QImage.Format.Format_ARGB32)
+    src = src.scaled(128, 128, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
+    bits = src.constBits()
+    bits.setsize(src.sizeInBytes())
+    a = np.frombuffer(bits, np.uint8).reshape(128, src.bytesPerLine() // 4, 4)[:, :128, 3].astype(np.float32)
+    a = _blur(np.pad(a, 32), 5)
+    out = np.zeros((192, 192, 4), np.uint8)
+    out[..., :3] = rgb
+    out[..., 3] = np.clip(a * 0.45, 0, 255).astype(np.uint8)
+    return QImage(out.data, 192, 192, 192 * 4, QImage.Format.Format_RGBA8888).copy()
 
 
 def paint_orb(painter: QPainter, rect: QRectF, seconds: float, *, energy: float = 0.0, muted: bool = False) -> None:
-    """Paint a glass sphere at the device's pixel density, with the original cursor mark.
+    """Paint the frosted orb at the device's pixel density, with the white arrow on top.
 
+    ``energy`` (0 to 1) churns the smoke, deepens the colour and lifts the glow.
     ``muted`` drains the colour, for a microphone that is off.
     """
     p = painter
@@ -126,40 +235,24 @@ def paint_orb(painter: QPainter, rect: QRectF, seconds: float, *, energy: float 
     p.scale(r, r)
     t = math.tau * (seconds % 12) / 12
     p.setPen(Qt.PenStyle.NoPen)
-    halo = QRadialGradient(QPointF(0, 0.06), 1.28)
-    halo.setColorAt(0.66, QColor(70, 70, 80, 60) if muted else tint(132, 54, 231, round(78 + 65 * energy)))
-    halo.setColorAt(1, tint(151, 92, 250, 0))
-    p.setBrush(halo)
-    p.drawEllipse(QPointF(0, 0.06), 1.28, 1.28)
+    gr, gg, gb = (150, 150, 160) if muted else tint(*_GLOW).getRgb()[:3]
+    glow = QRadialGradient(QPointF(0, 0.05), 1.34)
+    glow.setColorAt(0.68, QColor(gr, gg, gb, round(46 + 90 * energy)))
+    glow.setColorAt(1, QColor(gr, gg, gb, 0))
+    p.setBrush(glow)
+    p.drawEllipse(QPointF(0, 0.05), 1.34, 1.34)
+    shadow = QRadialGradient(QPointF(0, 0.16), 1.05)
+    shadow.setColorAt(0.82, QColor(30, 20, 70, 40))
+    shadow.setColorAt(1, QColor(30, 20, 70, 0))
+    p.setBrush(shadow)
+    p.drawEllipse(QPointF(0, 0.16), 1.05, 1.05)
     size = min(240, max(64, round(2 * r * p.device().devicePixelRatioF())))
-    p.save()
-    circle = QPainterPath()
-    circle.addEllipse(QPointF(), 1, 1)
-    p.setClipPath(circle, Qt.ClipOperation.IntersectClip)
-    liquid = _liquid(size, t, energy)
-    if muted:
-        liquid = liquid.convertToFormat(QImage.Format.Format_Grayscale8)
-    p.drawImage(QRectF(-1, -1, 2, 2), liquid)
-    # Tiny points travel through the fluid at varying depths.
-    p.setBrush(QColor(255, 253, 255, 186))
-    for i in range(13):
-        a = i * 2.4 + t + 0.18 * math.sin(2 * t + i)
-        d = 0.65 + 0.21 * math.sin(i * 13 + t)
-        radius = 0.006 + 0.004 * (i % 3)
-        p.drawEllipse(QPointF(d * math.cos(a), d * math.sin(a)), radius, radius)
-    shade = QRadialGradient(QPointF(0, 0.04), 0.72)
-    shade.setColorAt(0.15, QColor(40, 40, 46, 90) if muted else tint(53, 9, 113, 120))
-    shade.setColorAt(1, tint(69, 19, 122, 0))
-    p.setBrush(shade)
-    p.drawEllipse(QPointF(0, 0.04), 0.72, 0.72)
-    mark = _mark()
-    # A small mark keeps the liquid the main thing you see.
+    p.drawImage(QRectF(-1, -1, 2, 2), _ball(size, t, energy, muted))
+    # A small mark keeps the smoke the main thing you see; a soft shadow lifts it off the frost.
     s = 0.34 if r > 40 else 0.38
+    p.drawImage(QRectF(-1.5 * s, -1.5 * s + 0.04, 3 * s, 3 * s), _mark_shadow((60, 60, 70) if muted else tint(36, 23, 112).getRgb()[:3]))
+    mark = _mark()
     p.drawPixmap(QRectF(-s, -s, s * 2, s * 2), mark, QRectF(mark.rect()))
-    p.restore()
-    p.setPen(QPen(QColor(243, 236, 255, 178), 0.014))
-    p.setBrush(Qt.BrushStyle.NoBrush)
-    p.drawEllipse(QPointF(), 0.991, 0.991)
     p.restore()
 
 

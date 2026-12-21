@@ -511,8 +511,12 @@ def _run_desktop(model: str | None, *, live_window: str | None = None) -> int:
 
         @pyqtSlot(object)
         def _show_approval(self, req: dict) -> None:
-            req["ok"] = _approval_box(req["reason"], req["summary"], self._abort)
-            req["event"].set()
+            self._orb.set_attention(True)
+            try:
+                req["ok"] = _approval_box(req["reason"], req["summary"], self._abort)
+            finally:
+                self._orb.set_attention(False)
+                req["event"].set()
 
         def _on_capture(self, title: str) -> None:
             self._pill.set_text(f"Live capture - Esc to stop - {title}" if title else "", self._orb)
@@ -535,6 +539,7 @@ def _run_desktop(model: str | None, *, live_window: str | None = None) -> int:
             self._voice.set_paused(False)
             self._set_state(FloatingOrb.IDLE)
             self._show_status(text, auto_hide_ms=max(3500, min(9000, 2200 + 35 * len(text))))
+            self._orb.flash_done(ok and not self._abort.is_set())
             if ok and self._speak_replies and not self._orb.muted and not self._abort.is_set():
                 self._set_state(FloatingOrb.SPEAKING)
                 self._speaker.speak(text, on_done=self.sig_speech_done.emit)
