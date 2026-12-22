@@ -687,3 +687,29 @@ def test_28_a_local_server_without_a_key_keeps_the_saved_openai_key(desktop):
     assert (saved["OPENDIVE_PROVIDER"], saved["OPENDIVE_USE_LOCAL"]) == ("local", "1")  # and never sends it there
     desktop.c._save_api_provider("sk-new", "https://example.com/v1", "m")
     assert desktop.saved[-1]["OPENAI_API_KEY"] == "sk-new"
+
+
+def http_reply(status=200, *lines, headers=None):
+    response = MagicMock(status_code=status, headers=headers or {}, text="")
+    response.__enter__.return_value = response
+    response.iter_lines.return_value = iter(lines)
+    return response
+
+
+def test_29_claude_has_room_to_think_and_answer(clean_env):
+    clean_env("OPENDIVE_PROVIDER", "claude")
+    clean_env("ANTHROPIC_API_KEY", "sk-ant")
+    answer = json.dumps({"kind": "answer", "say": "Hi", "actions": []})
+    events = [
+        {"type": "message_start", "message": {"content": []}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "Let me see {"}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "abc"}},
+        {"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": answer[:9]}},
+        {"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": answer[9:]}},
+        {"type": "message_stop"},
+    ]
+    session = MagicMock()
+    session.post.return_value = http_reply(200, *(f"data: {json.dumps(e)}" for e in events))
+    assert CodexClient(session=session).decide("hi", b"jpg")["say"] == "Hi"
+    request = session.post.call_args.kwargs["json"]
+    assert request["max_tokens"] >= 8_000 and request["stream"] is True

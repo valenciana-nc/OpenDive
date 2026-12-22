@@ -26,6 +26,7 @@ API_URL = "https://api.openai.com/v1/responses"
 OPENAI_BASE = "https://api.openai.com/v1"
 ANTHROPIC_BASE = "https://api.anthropic.com/v1"
 ANTHROPIC_VERSION = "2023-06-01"
+ANTHROPIC_MAX_TOKENS = 16_000  # covers the model's thinking as well as its answer
 GEMINI_OPENAI_BASE = "https://generativelanguage.googleapis.com/v1beta/openai"
 XAI_BASE = "https://api.x.ai/v1"
 RETRYABLE = frozenset({429, 500, 502, 503, 504})
@@ -479,7 +480,8 @@ class CodexClient:
             msgs = _anthropic_messages(prompt, b64_jpeg, history=history)
             body: dict[str, Any] = {
                 "model": model,
-                "max_tokens": 1024,
+                "max_tokens": ANTHROPIC_MAX_TOKENS,
+                "stream": True,
                 "system": SYSTEM_PROMPT + "\nReturn ONLY valid JSON matching:\n" + json.dumps(STEP_SCHEMA),
                 "messages": msgs,
             }
