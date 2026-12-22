@@ -499,6 +499,10 @@ def _resolve_app_path(app_name: str) -> str | None:
     return None
 
 
+class LaunchError(RuntimeError):
+    """The target could not be opened. The message is safe to pass back to the model."""
+
+
 def launch(target: str) -> None:
     """Safely launch an http(s) URL, ms-settings URI, file, or executable without a shell."""
     value = str(target or "").strip()
@@ -510,7 +514,7 @@ def launch(target: str) -> None:
         # "&" is normal in a web address and never reaches a shell. Escape only what could end the address early.
         address = "".join(quote(ch) if ch in ' "<>\\^`{|}' else ch for ch in value)
         if not parsed.netloc or not webbrowser.open(address, new=0, autoraise=True):
-            raise RuntimeError("Could not open web URL.")
+            raise LaunchError("Could not open web URL.")
         return
     if any(ch in value for ch in _SHELL_META):
         raise ValueError("Invalid or unsafe launch target.")
@@ -519,7 +523,7 @@ def launch(target: str) -> None:
     if scheme == "ms-settings" or (is_explicit_path and Path(unquoted).exists()):
         startfile = getattr(os, "startfile", None)
         if startfile is None:
-            raise RuntimeError("Shell launch unavailable on this platform.")
+            raise LaunchError("Shell launch unavailable on this platform.")
         startfile(unquoted if scheme != "ms-settings" else value)
         return
     argv = [_strip_quotes(tok) for tok in shlex.split(value, posix=False)]
@@ -536,7 +540,9 @@ def launch(target: str) -> None:
     except FileNotFoundError:
         resolved = _resolve_app_path(argv[0])
         if not resolved:
-            raise
+            raise LaunchError(
+                f'No program called "{argv[0]}" was found. Press the win key, type the app\'s name and press enter instead.'
+            ) from None
         subprocess.Popen(
             [resolved, *argv[1:]],
             shell=False,

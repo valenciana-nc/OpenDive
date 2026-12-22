@@ -226,3 +226,23 @@ def test_07_unsafe_targets_are_still_refused(monkeypatch, target):
     monkeypatch.setattr(win32_input.webbrowser, "open", MagicMock(return_value=True))
     with pytest.raises((ValueError, RuntimeError)):
         win32_input.launch(target)
+
+
+@pytest.mark.parametrize("error", [
+    win32_input.LaunchError('No program called "spotfy" was found.'), PermissionError(13, "Access is denied"),
+    ValueError("Unsupported key: 'x'"),
+])
+def test_08_a_failed_step_goes_back_to_the_model(error):
+    driver = _FakeDriver()
+    driver.launch = MagicMock(side_effect=error)
+    agent = make_agent(act({"kind": "open", "text": "spotfy"}, {"kind": "type", "text": "jazz"}), DONE, driver=driver)
+    report = agent.run("play jazz")
+    assert report.ok and report.steps == 2
+    assert str(error) in agent.client.decide.call_args_list[1].kwargs["note"]
+    assert not any(call[0] == "type" for call in driver.calls)  # later steps of the batch must not run blind
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="needs Windows")
+def test_08_unknown_app_names_explain_what_to_do():
+    with pytest.raises(win32_input.LaunchError, match="win key"):
+        win32_input.launch("no-such-app-opendive")

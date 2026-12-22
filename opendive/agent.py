@@ -239,6 +239,7 @@ class SkydiveAgent:
                 opened, before_hwnd = False, self.driver.foreground_hwnd()
                 current_hwnd = before_hwnd
                 executed_labels: list[str] = []
+                failure = ""
                 for idx, action in enumerate(actions):
                     check_cancel()
                     if idx > 0:
@@ -252,7 +253,13 @@ class SkydiveAgent:
                                     return RunReport(False, "ask", f"Confirmation required: {mid_reason}", steps, total_actions, time.monotonic() - started)
                                 check_cancel()
                             current_hwnd = live_hwnd
-                    new_cursor, did_open, did_exec = self._exec_one(action, frame, current_hwnd, emit, abort)
+                    try:
+                        new_cursor, did_open, did_exec = self._exec_one(action, frame, current_hwnd, emit, abort)
+                    except (OSError, ValueError, win32_input.LaunchError) as exc:
+                        # An unknown app or key is the model's to correct. The rest of the batch relied on it.
+                        failure = f"{safety.describe(action)} failed: {exc}"
+                        log.warning("Step failed: %s", failure)
+                        break
                     launcher = safety.follow_launcher(action, launcher)
                     if new_cursor is not None:
                         expected_cursor = new_cursor
@@ -270,8 +277,10 @@ class SkydiveAgent:
                 note = (
                     "Executed: " + ", ".join(executed_labels)
                     if executed_labels
-                    else "Skipped invalid actions with missing coordinates."
+                    else "" if failure else "Skipped invalid actions with missing coordinates."
                 )
+                if failure:
+                    note = f"{note}. {failure} Try another way.".lstrip(". ")
                 self._wait_for_settle(
                     frame.probe, before_hwnd, opened=opened, deadline=deadline,
                     check_cancel=check_cancel, capture_point=capture_point,
