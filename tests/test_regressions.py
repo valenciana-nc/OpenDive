@@ -1139,3 +1139,8 @@ def test_50_a_network_error_names_the_right_server(clean_env, provider, key, hos
     session.post.side_effect = opendive.client.requests.ConnectionError("no route")
     with pytest.raises(ClientError, match=f"Network error contacting {host}: no route"):
         CodexClient(session=session).decide("hi", b"jpg")
+
+
+def test_51_a_question_without_a_console_is_a_no(monkeypatch):
+    monkeypatch.setattr(sys, "stdin", None)  # as under pythonw.exe
+    assert main._cli_confirm("This deletes a file.", "Press Delete") is False

@@ -23,8 +23,13 @@ log = logging.getLogger("opendive")
 ICON_PATH = ROOT / "assets" / "opendive_logo.ico"
 
 
+def _has_terminal() -> bool:
+    """Whether someone can answer a question here. Programs started without a console have no input at all."""
+    return sys.stdin is not None and sys.stdin.isatty()
+
+
 def _cli_confirm(reason: str, summary: str) -> bool | str:
-    if not sys.stdin.isatty():
+    if not _has_terminal():
         return False
     ans = input(f"[Confirm] {reason}\nActions: {summary}\nAllow? [y/N/a(ll for task)] ")
     choice = ans.strip().lower()
@@ -72,7 +77,7 @@ def _run_cli(
 
     def approve_live(reason, summary):
         nonlocal app, pill
-        if not sys.stdin.isatty():
+        if not _has_terminal():
             return False
         if app is None:
             from PyQt6.QtWidgets import QApplication
