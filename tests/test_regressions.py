@@ -15,7 +15,7 @@ from PyQt6.QtWidgets import QApplication
 
 import main
 from opendive import auth, hotkeys, safety, win32_input
-from opendive.agent import SkydiveAgent
+from opendive.agent import RunReport, SkydiveAgent
 from opendive.client import CancelledError, ClientError, CodexClient, _parse_step, claude_command
 from opendive.ui import ComputerUseOverlay, GhostCursor
 from tests.test_opendive import _FakeCapture, _FakeDriver
@@ -555,3 +555,19 @@ def test_21_a_second_launch_shows_the_running_app(desktop, monkeypatch):
         desktop.app.processEvents()
         time.sleep(0.01)
     assert orb.isVisible() and "Already running" in orb._status_text
+
+
+@pytest.mark.parametrize("status,declined,spoken", [
+    ("ask", False, True), ("ask", True, False), ("done", False, True), ("failed", False, False),
+])
+def test_22_questions_are_spoken_like_answers(desktop, status, declined, spoken):
+    c = desktop.c
+    c._speak_replies = True
+
+    def run(_goal, **_kw):
+        c._declined = declined
+        return RunReport(status == "done", status, "Which account should I use?")
+
+    c._agent.run = run
+    c._run_worker("pay the bill")
+    assert c._speaker.speak.called == spoken

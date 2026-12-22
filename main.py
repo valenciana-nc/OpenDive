@@ -207,7 +207,7 @@ def _run_desktop(model: str | None, *, base_url: str | None = None, live_window:
         sig_state = pyqtSignal(str)
         sig_status = pyqtSignal(str)
         sig_notice = pyqtSignal(str)
-        sig_reply = pyqtSignal(str, bool)
+        sig_reply = pyqtSignal(str, bool, bool)  # text, ok, is a question
         sig_cu = pyqtSignal(bool)
         sig_capture = pyqtSignal(str)
         sig_cursor = pyqtSignal(int, int)
@@ -686,6 +686,8 @@ def _run_desktop(model: str | None, *, base_url: str | None = None, live_window:
             ).start()
 
         def _run_worker(self, goal: str) -> None:
+            self._declined = False
+
             def on_event(kind: str, val) -> None:
                 if kind in {"status", "thinking"} and isinstance(val, str):
                     self.sig_status.emit(val)
@@ -705,7 +707,8 @@ def _run_desktop(model: str | None, *, base_url: str | None = None, live_window:
             finally:
                 if hasattr(self._agent.capture, "close"):
                     self._agent.capture.close()
-            self.sig_reply.emit(report.reply, report.ok)
+            question = report.status == "ask" and not self._declined
+            self.sig_reply.emit(report.reply, report.ok, question)
 
         def _confirm(self, reason: str, summary: str) -> bool:
             req = {"reason": reason, "summary": summary, "event": threading.Event(), "ok": False}
@@ -713,6 +716,7 @@ def _run_desktop(model: str | None, *, base_url: str | None = None, live_window:
             while not req["event"].wait(0.05):
                 if self._abort.is_set():
                     return False
+            self._declined = not req["ok"]
             return bool(req["ok"]) and not self._abort.is_set()
 
         @pyqtSlot(object)
@@ -744,13 +748,13 @@ def _run_desktop(model: str | None, *, base_url: str | None = None, live_window:
                 self._voice.set_paused(False)
                 self._set_state(FloatingOrb.IDLE)
 
-        def _on_reply(self, text: str, ok: bool) -> None:
+        def _on_reply(self, text: str, ok: bool, question: bool = False) -> None:
             log.info("Request finished in %.0f ms (from end of speech for voice)",
                      (time.perf_counter() - self._goal_t0) * 1000)
             self._busy = False
             self._on_computer_use(False)
             self._cursor.clear()
-            will_speak = ok and self._speak_replies and not self._orb.muted and not self._abort.is_set()
+            will_speak = (ok or question) and self._speak_replies and not self._orb.muted and not self._abort.is_set()
             if not will_speak:
                 self._voice.set_paused(False)
                 self._set_state(FloatingOrb.IDLE)
