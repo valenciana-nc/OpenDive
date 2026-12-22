@@ -526,7 +526,8 @@ class Speaker:
                 voice = comtypes.client.CreateObject("SAPI.SpVoice")
                 if not stop_ev.is_set():
                     voice.Speak(text, 3)  # SVSFlagsAsync | SVSFPurgeBeforeSpeak
-                    deadline = time.monotonic() + 30.0
+                    # Only a guard against a stuck audio device: even slow voices say about 5 characters a second.
+                    deadline = time.monotonic() + 30.0 + len(text) / 4
                     while time.monotonic() < deadline:
                         if stop_ev.is_set():
                             # Purge on the owning STA thread to avoid cross-thread COM violations.

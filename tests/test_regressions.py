@@ -18,7 +18,7 @@ from PyQt6.QtWidgets import QApplication, QMessageBox
 
 import main
 import opendive
-from opendive import auth, hotkeys, safety, win32_input
+from opendive import auth, hotkeys, safety, voice, win32_input
 from opendive.agent import RunReport, SkydiveAgent
 from opendive.live import LiveRun
 from opendive.client import (
@@ -880,3 +880,21 @@ def test_37_escape_stops_a_command_line_task(monkeypatch, capsys):
     monkeypatch.setattr(SkydiveAgent, "run", run)
     assert main._run_cli("tidy my desktop", model=None) == 1
     assert "Stopped by user." in capsys.readouterr().out and listener.stop.called
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="needs Windows")
+def test_38_long_answers_are_spoken_to_the_end(monkeypatch):
+    import comtypes.client
+
+    text, clock = "word " * 300, [0.0]  # 1,500 characters, about 100 seconds of speech
+    sapi = MagicMock()
+
+    def wait(_ms):
+        clock[0] += 1.0
+        return clock[0] >= 100
+
+    sapi.WaitUntilDone.side_effect = wait
+    monkeypatch.setattr(comtypes.client, "CreateObject", lambda _name: sapi)
+    monkeypatch.setattr(voice, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    voice.Speaker()._speak_sapi(text, threading.Event())
+    assert clock[0] == 100
