@@ -678,3 +678,12 @@ def test_27_saved_settings_survive_a_restart_with_two_env_files(tmp_path, monkey
     with patch.dict(os.environ, start, clear=True):  # the next start
         opendive.load_env_files()
         assert opendive.env("OPENDIVE_THEME") == "dark"
+
+
+def test_28_a_local_server_without_a_key_keeps_the_saved_openai_key(desktop):
+    desktop.c._save_api_provider("", "http://localhost:1234/v1", "llava")
+    saved = desktop.saved[-1]
+    assert "OPENAI_API_KEY" not in saved
+    assert (saved["OPENDIVE_PROVIDER"], saved["OPENDIVE_USE_LOCAL"]) == ("local", "1")  # and never sends it there
+    desktop.c._save_api_provider("sk-new", "https://example.com/v1", "m")
+    assert desktop.saved[-1]["OPENAI_API_KEY"] == "sk-new"

@@ -452,6 +452,9 @@ def _run_desktop(model: str | None, *, base_url: str | None = None, live_window:
             }, lambda: f"Connected local model: {self._client.provider_summary}.")
 
         def _save_api_provider(self, api_key: str, base_url: str, model_id: str) -> None:
+            if not api_key:  # only allowed for a server on this computer, so keep the key saved for OpenAI
+                self._save_local_provider(base_url, model_id)
+                return
             self._save({
                 "OPENDIVE_PROVIDER": "api",
                 "OPENAI_API_KEY": api_key,
