@@ -8,13 +8,14 @@ import sys
 import threading
 import time
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 from PyQt6.QtCore import QEvent, QRect
 from PyQt6.QtWidgets import QApplication
 
 import main
+import opendive
 from opendive import auth, hotkeys, safety, win32_input
 from opendive.agent import RunReport, SkydiveAgent
 from opendive.client import CancelledError, ClientError, CodexClient, _parse_step, claude_command
@@ -660,3 +661,20 @@ def test_26_stopping_during_a_reply_is_not_an_error():
     client = CodexClient(model="m", base_url="http://localhost:1/v1", session=session)
     with pytest.raises(CancelledError):
         client.decide("hi", b"jpg", should_abort=stop.is_set)
+
+
+def test_27_saved_settings_survive_a_restart_with_two_env_files(tmp_path, monkeypatch):
+    app, user = tmp_path / "app", tmp_path / "user" / "OpenDive"
+    app.mkdir()
+    user.mkdir(parents=True)
+    (app / ".env").write_text("OPENDIVE_THEME=light\nOPENDIVE_EFFORT=high\n", encoding="utf-8")
+    (user / ".env").write_text("OPENDIVE_THEME=light\nOPENDIVE_MODEL=from-file\n", encoding="utf-8")
+    monkeypatch.setattr(opendive, "ROOT", app)
+    start = {"LOCALAPPDATA": str(tmp_path / "user"), "OPENDIVE_MODEL": "from-shell"}
+    with patch.dict(os.environ, start, clear=True):
+        opendive.load_env_files()
+        assert (opendive.env("OPENDIVE_MODEL"), opendive.env("OPENDIVE_EFFORT")) == ("from-shell", "high")
+        opendive.save_env({"OPENDIVE_THEME": "dark"})
+    with patch.dict(os.environ, start, clear=True):  # the next start
+        opendive.load_env_files()
+        assert opendive.env("OPENDIVE_THEME") == "dark"

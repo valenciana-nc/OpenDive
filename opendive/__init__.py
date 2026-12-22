@@ -17,17 +17,18 @@ def user_data_dir() -> Path:
 
 
 def env_file_path() -> Path:
-    """Return the active .env path, falling back to user_data_dir if ROOT is read-only."""
-    local = ROOT / ".env"
+    """Where settings are saved: next to the app, or per user once that place turned out to be read-only."""
     fallback = user_data_dir() / ".env"
-    if fallback.exists() and not local.exists():
-        return fallback
-    return local
+    return fallback if fallback.exists() else ROOT / ".env"
 
 
-load_dotenv(ROOT / ".env")
-if (user_data_dir() / ".env").exists():
-    load_dotenv(user_data_dir() / ".env", override=True)
+def load_env_files() -> None:
+    """Real environment variables win, then the file that settings are saved to, then the other one."""
+    load_dotenv(user_data_dir() / ".env")
+    load_dotenv(ROOT / ".env")
+
+
+load_env_files()
 
 DEFAULT_MODEL = "gpt-6.1-terra"
 DEFAULT_EFFORT = "low"
