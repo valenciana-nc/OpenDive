@@ -300,6 +300,8 @@ class CodexClient:
                         raise CancelledError("Stopped by user.") from None
                     continue
                 if error is not None:
+                    if abort():  # closing the connection makes the helper fail in some arbitrary way
+                        raise CancelledError("Stopped by user.") from error
                     raise error
                 return text
         finally:

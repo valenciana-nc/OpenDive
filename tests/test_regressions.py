@@ -5,6 +5,7 @@ import json
 import os
 import socket
 import sys
+import threading
 import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -641,3 +642,21 @@ def test_25_key_names():
     keys = [Key.cmd_r, Key.ctrl_l, Key.esc, KeyCode.from_vk(0x41), KeyCode.from_char(" "), KeyCode.from_vk(0xFF)]
     assert [hotkeys.key_name(key) for key in keys] == ["win", "ctrl", "esc", "a", "space", None]
     assert hotkeys.Hotkey("Win + J", list).keys == {"win", "j"}
+
+
+def test_26_stopping_during_a_reply_is_not_an_error():
+    stop = threading.Event()
+
+    def lines():
+        yield b'data: {"type": "response.output_text.delta", "delta": "{"}'
+        stop.set()  # the user presses Esc, which closes the connection under the reader
+        raise AttributeError("'NoneType' object has no attribute 'read'")
+
+    response = MagicMock(status_code=200)
+    response.__enter__.return_value = response
+    response.iter_lines.side_effect = lines
+    session = MagicMock()
+    session.post.return_value = response
+    client = CodexClient(model="m", base_url="http://localhost:1/v1", session=session)
+    with pytest.raises(CancelledError):
+        client.decide("hi", b"jpg", should_abort=stop.is_set)
