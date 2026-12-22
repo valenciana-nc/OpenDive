@@ -144,7 +144,9 @@ class LiveRun:
                 return self.report(decision["kind"], decision["say"] or "Finished.")
             action = decision["actions"][0]
             reason = safety.check_batch([action], self.target.title, process_name(self.target.pid))
+            waited = 0.0
             if reason:
+                asked = time.monotonic()
                 allowed = self.agent.confirm and feed.confirm(self.agent.confirm, reason, safety.describe(action))
                 if not allowed:
                     if self.abort():
@@ -155,9 +157,10 @@ class LiveRun:
                     self.agent.driver.focus_hwnd(self.target.hwnd)
                 self._wait_for_target_focus(2.0)
                 self.check()
+                waited = time.monotonic() - asked
             self.emit("status", "Live capture - verifying input.")
             point = self.target.point(action["x"], action["y"]) if action["kind"] == "click" else None
-            if not self.current(feed, sample, point):
+            if not self.current(feed, sample, point, waited=waited):
                 continue
             if point is not None:
                 self.cursor = self.agent.driver.live_click(*point)
@@ -171,9 +174,11 @@ class LiveRun:
             until = time.monotonic() + UNCHANGED_TIMEOUT
         return self.report("stopped", "Reached the live step limit.")
 
-    def current(self, feed, sample, point=None):
+    def current(self, feed, sample, point=None, *, waited=0.0):
+        """Whether the window still looks as it did for this decision. Time spent asking you is not counted
+        as age, because feed.verify() compares the window with the very image you were asked about."""
         self.check()
-        if time.monotonic() - sample.captured > MAX_DECISION_AGE:
+        if time.monotonic() - sample.captured - waited > MAX_DECISION_AGE:
             raise ScopeError("Live decision expired. No action taken.")
         if not feed.verify(sample):
             self.emit("status", "Live capture - skipped a changed frame.")
@@ -181,4 +186,4 @@ class LiveRun:
         if self.target.check(point) != sample.focus:
             raise ScopeError("Keyboard focus changed. No action taken.")
         self.check()
-        return time.monotonic() - sample.captured <= MAX_DECISION_AGE
+        return time.monotonic() - sample.captured - waited <= MAX_DECISION_AGE

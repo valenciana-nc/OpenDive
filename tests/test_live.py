@@ -147,6 +147,24 @@ def test_expired_decision(rig, monkeypatch):
     agent.driver.live_click.assert_not_called()
 
 
+@pytest.mark.parametrize("changed", [False, True])
+def test_slow_approval_still_counts_unless_the_window_changed(rig, monkeypatch, changed):
+    agent, wire, feed, _ = rig
+    wire.results = deque([act(dict(CLICK, label="Send message")), DONE])
+    now = [time.monotonic()]
+    monkeypatch.setattr(live.time, "monotonic", lambda: now[0])
+
+    def answer(reason, _label):
+        if "Send" in reason:
+            now[0] += 60  # longer than MAX_DECISION_AGE
+            feed.verify.side_effect = [not changed, True, True, True]
+        return True
+
+    agent.confirm.side_effect = answer
+    agent.run("send it")
+    assert agent.driver.live_click.call_count == (0 if changed else 1)
+
+
 def test_changed_target_and_changed_focus(rig):
     agent, wire, _, target = rig
     target.check.side_effect = [20, 20, ScopeError("Covered by another window")]
