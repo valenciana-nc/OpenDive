@@ -280,7 +280,7 @@ class SkydiveAgent:
                     except (OSError, ValueError, win32_input.LaunchError) as exc:
                         # An unknown app or key is the model's to correct. The rest of the batch relied on it.
                         failure = f"{safety.describe(action)} failed: {exc}"
-                        log.warning("Step failed: %s", failure)
+                        log.warning("Step failed (%s): %s", action.get("kind"), exc)
                         break
                     launcher = safety.follow_launcher(action, launcher)
                     if new_cursor is not None:

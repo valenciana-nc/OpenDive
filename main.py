@@ -642,7 +642,7 @@ def _run_desktop(model: str | None, *, base_url: str | None = None, live_window:
                 return
             self._transcribing = False
             voice_t0 = self._voice_t0
-            log.info("Voice: transcribed in %.0f ms -> %r", (time.perf_counter() - voice_t0) * 1000, text)
+            log.info("Voice: transcribed %d words in %.0f ms", len(text.split()), (time.perf_counter() - voice_t0) * 1000)
             if text:
                 self._start_goal(text)
                 self._goal_t0 = voice_t0

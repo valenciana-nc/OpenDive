@@ -945,3 +945,16 @@ def test_39_a_microphone_plugged_in_later_is_found(microphone):
     microphone.sd.InputStream.side_effect = [OSError("Error querying device -1"), MagicMock()]
     assert voice.VoiceListener(lambda _wav: None).start_ptt()
     assert microphone.sd._initialize.called
+
+
+def test_40_what_you_say_or_type_is_not_logged(desktop, monkeypatch, caplog):
+    caplog.set_level("DEBUG")
+    c = desktop.c
+    monkeypatch.setattr(c, "_start_goal", lambda _goal: None)
+    c._transcribing = True
+    c._finish_transcription(c._voice_serial, "my pin is hunter2", "")
+    driver = _FakeDriver()
+    driver.type_text = MagicMock(side_effect=OSError("blocked"))
+    make_agent(act({"kind": "type", "text": "hunter2"}), DONE, driver=driver).run("log in")
+    assert "transcribed 4 words" in caplog.text and "Step failed (type): blocked" in caplog.text
+    assert "hunter2" not in caplog.text
