@@ -251,6 +251,7 @@ class SkydiveAgent:
                                 summary = safety.describe_batch([action], *window[:2])
                                 if self.confirm is None or not self.confirm(mid_reason, summary):
                                     return RunReport(False, "ask", f"Confirmation required: {mid_reason}", steps, total_actions, time.monotonic() - started)
+                                expected_cursor = self.driver.cursor_pos()  # the mouse was needed to answer
                                 check_cancel()
                             current_hwnd = live_hwnd
                     try:

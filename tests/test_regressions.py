@@ -498,3 +498,25 @@ def test_17_codex_refresh_token_is_never_spent(codex_login, monkeypatch):
     post.assert_not_called()
     codex_login(3600)  # Codex renewed its own token, so OpenDive can use it again
     assert auth.is_signed_in() and auth.get_credentials()
+
+
+def test_18_clicking_yes_during_a_batch_is_not_a_takeover():
+    driver = _FakeDriver()
+    driver.pointer = (100, 100)
+    driver.cursor_pos = lambda: driver.pointer
+    driver.user_moved_mouse = lambda expected: expected is not None and expected != driver.pointer
+
+    def click(x, y, **_kw):
+        driver.pointer, driver.hwnd = (x, y), 77  # the click opens another window, a terminal
+        driver.title, driver.identity = "Terminal", ("windowsterminal.exe", "")
+        return x, y
+
+    def confirm(_reason, _summary):
+        driver.pointer = (900, 500)  # the user moves to the Yes button
+        return True
+
+    driver.click = click
+    agent = make_agent(act({"kind": "click", "x": 5, "y": 5}, {"kind": "type", "text": "dir\n"}), DONE, driver=driver,
+                       confirm=confirm)
+    report = agent.run("list files")
+    assert report.ok and ("type", "dir\n") in driver.calls
