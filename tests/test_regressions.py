@@ -530,3 +530,14 @@ def test_19_text_sent_while_busy_is_kept(desktop):
     c._orb._submit()
     assert c._orb._input.text() == "also email the report" and "kept" in c._orb._status_text
     c._busy = False
+
+
+@pytest.mark.parametrize("bar_was_open", [False, True])
+def test_20_hotkey_brings_back_a_hidden_orb(desktop, bar_was_open):
+    orb = desktop.c._orb
+    orb.toggle_chat(bar_was_open)
+    orb.hide()
+    desktop.c.sig_toggle_chat.emit()
+    assert orb.isVisible() and orb._chat_open
+    desktop.c.sig_toggle_chat.emit()
+    assert orb.isVisible() and not orb._chat_open

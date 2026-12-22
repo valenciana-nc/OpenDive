@@ -341,7 +341,11 @@ class FloatingOrb(QWidget):
     # ----- quick bar ----------------------------------------------------------------------
 
     def toggle_chat(self, open_state: bool | None = None) -> None:
-        target = (not self._chat_open) if open_state is None else bool(open_state)
+        hidden = not self.isVisible()
+        target = (hidden or not self._chat_open) if open_state is None else bool(open_state)
+        if target and hidden:
+            self.show()
+            self.raise_()
         if target == self._chat_open:
             if target:
                 if _is_windows_gui():
