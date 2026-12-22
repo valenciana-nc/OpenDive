@@ -1144,3 +1144,10 @@ def test_50_a_network_error_names_the_right_server(clean_env, provider, key, hos
 def test_51_a_question_without_a_console_is_a_no(monkeypatch):
     monkeypatch.setattr(sys, "stdin", None)  # as under pythonw.exe
     assert main._cli_confirm("This deletes a file.", "Press Delete") is False
+
+
+def test_52_an_update_removes_old_program_files_but_no_user_data():
+    script = (opendive.ROOT / "installer" / "OpenDive.iss").read_text(encoding="utf-8")
+    section = script.split("[InstallDelete]")[1].split("[Files]")[0]
+    names = [line.split('Name: "')[1].rstrip('"') for line in section.splitlines() if line.startswith("Type:")]
+    assert names == ["{app}\\opendive", "{app}\\runtime"]
