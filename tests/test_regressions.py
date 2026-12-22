@@ -1127,3 +1127,15 @@ def test_49_closing_settings_while_it_looks_for_models(desktop, monkeypatch):
     closed.set()
     search.join(5)
     assert not search.is_alive() and errors == []
+
+
+@pytest.mark.parametrize("provider,key,host", [
+    ("claude", "ANTHROPIC_API_KEY", "api.anthropic.com"), ("grok", "XAI_API_KEY", "api.x.ai"),
+])
+def test_50_a_network_error_names_the_right_server(clean_env, provider, key, host):
+    clean_env("OPENDIVE_PROVIDER", provider)
+    clean_env(key, "key")
+    session = MagicMock()
+    session.post.side_effect = opendive.client.requests.ConnectionError("no route")
+    with pytest.raises(ClientError, match=f"Network error contacting {host}: no route"):
+        CodexClient(session=session).decide("hi", b"jpg")

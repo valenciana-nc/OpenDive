@@ -733,7 +733,7 @@ class CodexClient:
                     raise ClientError(
                         f"Could not connect to local model server at {base_url}. Make sure Ollama, LM Studio, or your local server is running."
                     ) from exc
-                target = f"local server ({base_url})" if is_local else "OpenAI"
+                target = f"local server ({base_url})" if is_local else urlsplit(url).hostname
                 last_err = ClientError(f"Network error contacting {target}: {exc}")
                 delay = 0.5 * (2**transient_failures)
                 transient_failures += 1
