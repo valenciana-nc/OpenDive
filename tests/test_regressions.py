@@ -898,3 +898,50 @@ def test_38_long_answers_are_spoken_to_the_end(monkeypatch):
     monkeypatch.setattr(voice, "time", SimpleNamespace(monotonic=lambda: clock[0]))
     voice.Speaker()._speak_sapi(text, threading.Event())
     assert clock[0] == 100
+
+
+@pytest.fixture
+def microphone(monkeypatch):
+    """A fake audio system and clock. ``block()`` delivers 32 ms of sound from the newest stream."""
+    rig = SimpleNamespace(sd=MagicMock(), now=100.0)
+    monkeypatch.setattr(voice, "sd", rig.sd)
+    monkeypatch.setattr(voice, "time", SimpleNamespace(monotonic=lambda: rig.now))
+    rig.block = lambda: rig.sd.InputStream.call_args.kwargs["callback"](
+        voice.np.zeros((voice.BLOCK_SAMPLES, 1), dtype="int16"), voice.BLOCK_SAMPLES, None, None)
+    return rig
+
+
+def test_39_a_lost_microphone_is_opened_again(microphone):
+    listener = voice.VoiceListener(lambda _wav: None)
+    assert listener.check()  # nothing to do while it is off
+    listener.set_hands_free(True)
+    for _ in range(3):
+        microphone.now += 1.5
+        microphone.block()
+        assert listener.check()
+    assert microphone.sd.InputStream.call_count == 1
+    for expected in (2, 3):  # unplugged twice, and replaced each time
+        microphone.now += 5
+        assert listener.check() and microphone.sd.InputStream.call_count == expected
+        assert microphone.sd._initialize.called and listener._hands_free
+        microphone.block()
+
+
+@pytest.mark.parametrize("opens", [True, False])
+def test_39_a_microphone_that_is_gone_is_reported(desktop, microphone, opens):
+    c = desktop.c
+    c._set_hands_free(True)
+    assert c._orb.hands_free
+    if not opens:
+        microphone.sd.InputStream.side_effect = OSError("Error querying device -1")
+    for _ in range(2):
+        microphone.now += 5
+        c._check_microphone()
+    assert not c._orb.hands_free and c._orb._status_text == "Microphone disconnected"
+    assert c._voice.check() and c._voice._stream is None
+
+
+def test_39_a_microphone_plugged_in_later_is_found(microphone):
+    microphone.sd.InputStream.side_effect = [OSError("Error querying device -1"), MagicMock()]
+    assert voice.VoiceListener(lambda _wav: None).start_ptt()
+    assert microphone.sd._initialize.called

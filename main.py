@@ -261,6 +261,8 @@ def _run_desktop(model: str | None, *, base_url: str | None = None, live_window:
             self._voice_serial = 0
             self._voice_t0 = self._goal_t0 = time.perf_counter()
             self._voice = VoiceListener(self.sig_voice_audio.emit, on_speech_start=self.sig_voice_start.emit)
+            self._mic_timer = QTimer(self, interval=3000, timeout=self._check_microphone)
+            self._mic_timer.start()
             threading.Thread(target=warm_up_voice, name="opendive-warmup", daemon=True).start()
 
             self.sig_state.connect(self._set_state)
@@ -566,6 +568,14 @@ def _run_desktop(model: str | None, *, base_url: str | None = None, live_window:
             if error or not self._busy:  # a running task keeps its own status
                 self._show_status(error or ("Listening…" if ok else ""), auto_hide_ms=5500 if error else 1600)
 
+        def _check_microphone(self) -> None:
+            if self._voice.check():
+                return
+            self._orb.set_hands_free(False)
+            if self._orb.state == FloatingOrb.LISTENING:
+                self._set_state(FloatingOrb.IDLE)
+            self._show_notice("Microphone disconnected")
+
         def _on_muted(self, muted: bool) -> None:
             if muted:
                 self._discard_voice()
@@ -821,6 +831,7 @@ def _run_desktop(model: str | None, *, base_url: str | None = None, live_window:
             self._client.abort_active()
             self._voice_serial += 1
             self._speaker.stop()
+            self._mic_timer.stop()
             self._voice.close()
             if self._listener is not None:
                 self._listener.stop()

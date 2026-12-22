@@ -21,6 +21,7 @@ log = logging.getLogger("opendive.voice")
 SAMPLE_RATE = 16000
 BLOCK_SAMPLES = 512  # 32ms frames at 16 kHz
 MAX_PTT_FRAMES = 60 * SAMPLE_RATE // BLOCK_SAMPLES
+MIC_SILENT_S = 2.0  # a working microphone delivers a block every 32 ms, however quiet the room is
 
 
 def _openai_api_key() -> str:
@@ -265,6 +266,8 @@ class VoiceListener:
         self._lock = threading.Lock()
         self._device_lock = threading.Lock()
         self._stream = None
+        self._heard_at = 0.0  # when the microphone last delivered audio
+        self._reopened = False  # and nothing was heard since
         self._hands_free = False
         self._paused = False
         self._ptt_active = False
@@ -345,7 +348,40 @@ class VoiceListener:
             self._reset_detection()
         self._sync_stream()
 
-    def _sync_stream(self) -> None:
+    def check(self) -> bool:
+        """Reopen the microphone after it was unplugged or the PC slept. False once it is gone for good."""
+        with self._lock:
+            silent = time.monotonic() - self._heard_at
+            if self._stream is None or not (self._hands_free or self._ptt_active) or silent < MIC_SILENT_S:
+                return True
+            gave_up = self._reopened
+            self._reopened = True
+        if not gave_up:
+            log.warning("The microphone stopped delivering audio. Opening it again.")
+            try:
+                self._sync_stream(restart=True)
+                return True
+            except Exception as exc:
+                log.warning("Could not open the microphone again: %s", exc)
+        try:
+            self.close()
+        except Exception as exc:
+            log.debug("Closing the lost microphone: %s", exc)
+        return False
+
+    @staticmethod
+    def _open_stream(callback):
+        stream = sd.InputStream(
+            samplerate=SAMPLE_RATE, channels=1, dtype="int16", blocksize=BLOCK_SAMPLES, callback=callback,
+        )
+        try:
+            stream.start()
+        except Exception:
+            stream.close()
+            raise
+        return stream
+
+    def _sync_stream(self, *, restart: bool = False) -> None:
         if sd is None:
             return
         # PortAudio stop waits for the callback. Never hold the callback lock here.
@@ -353,17 +389,27 @@ class VoiceListener:
             with self._lock:
                 need = self._hands_free or self._ptt_active
             stream = self._stream
-            if need and stream is None:
-                s = sd.InputStream(
-                    samplerate=SAMPLE_RATE, channels=1, dtype="int16",
-                    blocksize=BLOCK_SAMPLES, callback=self._on_audio,
-                )
+            if restart and stream is not None:
+                self._stream = None
                 try:
-                    s.start()
+                    stream.abort()
+                    stream.close()
+                except Exception as exc:
+                    log.debug("Closing the lost microphone: %s", exc)
+                stream = None
+                sd._terminate()
+                sd._initialize()
+            if need and stream is None:
+                self._heard_at = time.monotonic()
+                if not restart:
+                    self._reopened = False
+                try:
+                    self._stream = self._open_stream(self._on_audio)
                 except Exception:
-                    s.close()
-                    raise
-                self._stream = s
+                    # PortAudio lists the devices only once, so it misses one that was plugged in later.
+                    sd._terminate()
+                    sd._initialize()
+                    self._stream = self._open_stream(self._on_audio)
             elif not need and stream is not None:
                 self._stream = None
                 try:
@@ -377,6 +423,7 @@ class VoiceListener:
         emit_wav: bytes | None = None
         started_speech = False
         with self._lock:
+            self._heard_at, self._reopened = time.monotonic(), False
             if self._ptt_active:
                 if len(self._ptt_buf) < MAX_PTT_FRAMES:
                     self._ptt_buf.append(raw)
