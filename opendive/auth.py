@@ -104,6 +104,7 @@ class TokenSet:
     id_token: str
     expires_at: float
     account_id: str | None = None
+    borrowed: bool = False  # read from the Codex CLI's file, which only Codex may renew
 
 
 def _decode_jwt(jwt: str) -> dict | None:
@@ -186,7 +187,7 @@ def _load_codex_cli_tokens(path: Path) -> TokenSet | None:
     acct = tokens.get("account_id")
     if not isinstance(acct, str) or not acct:
         acct = _account_id(id_token)
-    return TokenSet(access, str(tokens.get("refresh_token") or ""), id_token, expires_at, acct)
+    return TokenSet(access, str(tokens.get("refresh_token") or ""), id_token, expires_at, acct, borrowed=True)
 
 
 def sign_out() -> None:
@@ -208,7 +209,8 @@ def sign_out() -> None:
 
 
 def is_signed_in() -> bool:
-    return load_tokens() is not None
+    tokens = load_tokens()
+    return tokens is not None and not (tokens.borrowed and tokens.expires_at <= time.time())
 
 
 def account_email() -> str | None:
@@ -253,8 +255,11 @@ def get_credentials(*, force_refresh: bool = False) -> tuple[str, str | None]:
     tokens = load_tokens()
     if tokens is None:
         raise NotSignedIn("Not signed in. Right-click the orb or run `python main.py --login` to sign in with ChatGPT.")
-    if not force_refresh and tokens.expires_at - time.time() >= REFRESH_LEEWAY_SEC:
+    if not force_refresh and tokens.expires_at - time.time() >= (0 if tokens.borrowed else REFRESH_LEEWAY_SEC):
         return tokens.access_token, tokens.account_id
+    if tokens.borrowed:
+        # A refresh token works once. Spending Codex's would leave the Codex CLI with a dead one.
+        raise NotSignedIn("Your Codex sign-in has expired. Sign in with ChatGPT in Settings, or run `codex` once to renew it.")
     with _lock:
         current = load_tokens() or tokens
         if not force_refresh and current.expires_at - time.time() >= REFRESH_LEEWAY_SEC:

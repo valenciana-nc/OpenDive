@@ -14,7 +14,7 @@ from PyQt6.QtCore import QEvent, QRect
 from PyQt6.QtWidgets import QApplication
 
 import main
-from opendive import hotkeys, safety, win32_input
+from opendive import auth, hotkeys, safety, win32_input
 from opendive.agent import SkydiveAgent
 from opendive.client import CancelledError, ClientError, CodexClient, _parse_step, claude_command
 from opendive.ui import ComputerUseOverlay, GhostCursor
@@ -466,3 +466,35 @@ def test_16_native_program_and_broken_shim(tmp_path):
     broken.write_text("@echo hello", encoding="utf-8")
     with pytest.raises(ClientError, match="native Claude Code"):
         claude_command(str(broken))
+
+
+@pytest.fixture
+def codex_login(monkeypatch, tmp_path):
+    """Only the Codex CLI is signed in. Returns a function that sets how long its token still works."""
+    path = tmp_path / "auth.json"
+    monkeypatch.setattr(auth, "CODEX_AUTH_PATH", path)
+    monkeypatch.setattr(auth, "TOKEN_STORE_PATH", tmp_path / "store" / "auth.dpapi")
+    monkeypatch.setattr(auth.keyring, "get_password", lambda *_a: None)
+
+    def expires_in(seconds):
+        from tests.test_opendive import _fake_jwt
+
+        path.write_text(json.dumps({"tokens": {"access_token": _fake_jwt({"exp": time.time() + seconds}),
+                                               "refresh_token": "codex-refresh", "account_id": "acct"}}), encoding="utf-8")
+
+    return expires_in
+
+
+def test_17_codex_refresh_token_is_never_spent(codex_login, monkeypatch):
+    post = MagicMock()
+    monkeypatch.setattr(auth.requests, "post", post)
+    codex_login(3600)
+    assert auth.is_signed_in() and auth.get_credentials()[1] == "acct"
+    codex_login(-10)
+    assert not auth.is_signed_in()
+    for force in (False, True):
+        with pytest.raises(auth.NotSignedIn, match="Codex sign-in has expired"):
+            auth.get_credentials(force_refresh=force)
+    post.assert_not_called()
+    codex_login(3600)  # Codex renewed its own token, so OpenDive can use it again
+    assert auth.is_signed_in() and auth.get_credentials()
