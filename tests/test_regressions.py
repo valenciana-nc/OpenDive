@@ -9,10 +9,13 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+from PyQt6.QtCore import QEvent, QRect
+from PyQt6.QtWidgets import QApplication
 
 from opendive import hotkeys, safety, win32_input
 from opendive.agent import SkydiveAgent
 from opendive.client import CancelledError, CodexClient
+from opendive.ui import ComputerUseOverlay, GhostCursor
 from tests.test_opendive import _FakeCapture, _FakeDriver
 
 DONE = {"kind": "done", "say": "ok", "actions": []}
@@ -314,3 +317,25 @@ def test_10_the_callers_stop_check_never_runs_on_the_request_thread(silent_serve
     with pytest.raises(CancelledError):
         CodexClient(model="m", base_url=silent_server).decide("hi", b"jpg", should_abort=stop)
     assert seen == {threading.current_thread()}
+
+
+@pytest.fixture
+def slot_errors(monkeypatch):
+    """Errors raised inside Qt slots. Without a hook PyQt would end the whole test process."""
+    errors = []
+    monkeypatch.setattr(sys, "excepthook", lambda _type, exc, _tb: errors.append(exc))
+    return errors
+
+
+@pytest.mark.parametrize("kind", [ComputerUseOverlay, GhostCursor])
+def test_11_resolution_change_after_a_monitor_change_is_safe(kind, slot_errors):
+    app = QApplication.instance() or QApplication([])
+    overlay = kind(app)
+    try:
+        overlay._rebuild_windows()  # what adding or removing a monitor does
+        app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        app.primaryScreen().geometryChanged.emit(QRect(0, 0, 1280, 720))
+        assert slot_errors == []
+        assert overlay._windows[0].geometry() == QRect(0, 0, 1280, 720)
+    finally:
+        overlay.close()

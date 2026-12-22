@@ -794,7 +794,21 @@ class _OverlayWindow(QWidget):
             self.setAttribute(attr, True)
         if screen is not None:
             self.setGeometry(screen.geometry())
+            screen.geometryChanged.connect(self._fit_screen)
         exclude_from_capture(self)
+
+    def _fit_screen(self, geometry: QRect) -> None:
+        self.setGeometry(geometry)
+
+    def dispose(self) -> None:
+        """Stop following the monitor before going away, because the monitor usually outlives this window."""
+        if self._screen is not None:
+            try:
+                self._screen.geometryChanged.disconnect(self._fit_screen)
+            except (RuntimeError, TypeError):
+                pass  # the monitor was unplugged and its connections went with it
+        self.close()
+        self.deleteLater()
 
 
 def _place_near(widget: QWidget, anchor: QWidget) -> None:
@@ -996,12 +1010,10 @@ class ComputerUseOverlay(QObject):
 
     def _rebuild_windows(self) -> None:
         for w in self._windows:
-            w.close()
-            w.deleteLater()
+            w.dispose()
         self._windows = []
         for s in self._app.screens():
             w = _AuraWindow(s)
-            s.geometryChanged.connect(lambda _g, win=w, scr=s: win.setGeometry(scr.geometry()))
             if self._active:
                 w.show()
                 w.raise_()
@@ -1033,8 +1045,7 @@ class ComputerUseOverlay(QObject):
             except TypeError:
                 pass
         for w in self._windows:
-            w.close()
-            w.deleteLater()
+            w.dispose()
         self._windows.clear()
 
 
@@ -1104,13 +1115,8 @@ class GhostCursor(QObject):
 
     def _rebuild_windows(self) -> None:
         for w in self._windows:
-            w.close()
-            w.deleteLater()
-        self._windows = []
-        for s in self._app.screens():
-            w = _PointerWindow(s)
-            s.geometryChanged.connect(lambda _g, win=w, scr=s: win.setGeometry(scr.geometry()))
-            self._windows.append(w)
+            w.dispose()
+        self._windows = [_PointerWindow(s) for s in self._app.screens()]
 
     def move_to(self, x: int, y: int) -> None:
         dst = QPointF(float(x), float(y))
@@ -1148,6 +1154,5 @@ class GhostCursor(QObject):
             except TypeError:
                 pass
         for w in self._windows:
-            w.close()
-            w.deleteLater()
+            w.dispose()
         self._windows.clear()
