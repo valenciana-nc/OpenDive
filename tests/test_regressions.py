@@ -16,7 +16,7 @@ from PyQt6.QtWidgets import QApplication
 import main
 from opendive import hotkeys, safety, win32_input
 from opendive.agent import SkydiveAgent
-from opendive.client import CancelledError, ClientError, CodexClient, _parse_step
+from opendive.client import CancelledError, ClientError, CodexClient, _parse_step, claude_command
 from opendive.ui import ComputerUseOverlay, GhostCursor
 from tests.test_opendive import _FakeCapture, _FakeDriver
 
@@ -426,3 +426,43 @@ def test_14_a_step_that_makes_no_sense_ends_the_batch(bad):
 def test_14_non_finite_coordinates_are_not_clicked():
     raw = '{"kind": "act", "say": "", "actions": [{"kind": "click", "x": Infinity, "y": NaN, "amount": Infinity}]}'
     assert _parse_step(raw)["actions"][0]["x"] == -1.0
+
+
+NPM_SHIM = """@ECHO off
+GOTO start
+:find_dp0
+SET dp0=%~dp0
+EXIT /b
+:start
+SETLOCAL
+CALL :find_dp0
+
+IF EXIST "%dp0%\\node.exe" (
+  SET "_prog=%dp0%\\node.exe"
+) ELSE (
+  SET "_prog=node"
+)
+
+endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\\{target}" %*
+"""
+
+
+@pytest.mark.parametrize("target", ["node_modules\\@anthropic-ai\\claude-code\\cli.js",
+                                    "node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe"])
+def test_16_npm_shim_is_replaced_by_the_real_program(tmp_path, monkeypatch, target):
+    shim = tmp_path / "claude.cmd"
+    shim.write_text(NPM_SHIM.replace("{target}", target), encoding="utf-8")
+    program = tmp_path.joinpath(*target.split("\\"))
+    program.parent.mkdir(parents=True)
+    program.touch()
+    monkeypatch.setattr("opendive.client.shutil.which", lambda name: "C:/node/node.exe")
+    expected = [str(program)] if target.endswith(".exe") else ["C:/node/node.exe", str(program)]
+    assert claude_command(str(shim)) == expected
+
+
+def test_16_native_program_and_broken_shim(tmp_path):
+    assert claude_command("C:/bin/claude.exe") == ["C:/bin/claude.exe"]
+    broken = tmp_path / "claude.cmd"
+    broken.write_text("@echo hello", encoding="utf-8")
+    with pytest.raises(ClientError, match="native Claude Code"):
+        claude_command(str(broken))

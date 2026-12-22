@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 import uuid
+from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
@@ -72,6 +73,31 @@ def find_claude_cli(explicit_path: str = "") -> str | None:
     if candidate:
         return candidate if os.path.isfile(candidate) else shutil.which(candidate)
     return shutil.which("claude")
+
+
+def claude_command(cli: str) -> list[str]:
+    """How to start the Claude CLI without going through cmd.exe.
+
+    npm installs a claude.cmd shim. cmd.exe cuts arguments at the first line break, so the instructions
+    and every option after them would be lost. Start the program behind the shim instead.
+    """
+    shim = Path(cli)
+    if shim.suffix.lower() not in {".cmd", ".bat"}:
+        return [cli]
+    try:
+        targets = re.findall(r'"%(?:~dp0|dp0%)\\?([^"%]+)"', shim.read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        targets = []
+    for target in reversed(targets):
+        program = shim.parent / target
+        if program.suffix.lower() == ".exe" and program.stem.lower() != "node" and program.is_file():
+            return [str(program)]
+        if program.suffix.lower() in {".js", ".cjs", ".mjs"} and program.is_file():
+            bundled = shim.parent / "node.exe"
+            node = str(bundled) if bundled.is_file() else shutil.which("node")
+            if node:
+                return [node, str(program)]
+    raise ClientError(f"Could not start Claude through {cli}. Install the native Claude Code app, then try again.")
 
 
 def is_local_base_url(value: str) -> bool:
@@ -515,7 +541,7 @@ class CodexClient:
             },
         }) + "\n"
         cmd = [
-            cli,
+            *claude_command(cli),
             "-p",
             "--input-format", "stream-json",
             "--output-format", "stream-json",
