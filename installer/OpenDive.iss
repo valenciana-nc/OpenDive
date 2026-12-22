@@ -27,6 +27,11 @@ RestartApplications=no
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
+; Program files of the previous version. Settings, logs and voice models are kept.
+[InstallDelete]
+Type: filesandordirs; Name: "{app}\opendive"
+Type: filesandordirs; Name: "{app}\runtime"
+
 [Files]
 Source: "{#Payload}\*"; DestDir: "{app}"; Excludes: "__pycache__\*,*.pyc,*.pyo"; Flags: ignoreversion recursesubdirs createallsubdirs
 
