@@ -750,11 +750,15 @@ class SettingsDialog(QDialog):
         self._local_msg.show()
 
         def _probe() -> None:
+            models, error = [], ""
             try:
                 models = discover_local_models(base)
-                self._local_models_ready.emit(models, "")
             except Exception as exc:
-                self._local_models_ready.emit([], str(exc))
+                error = str(exc)
+            try:
+                self._local_models_ready.emit(models, error)
+            except RuntimeError:
+                pass  # Settings was closed in the meantime
 
         threading.Thread(target=_probe, name="opendive-local-detect", daemon=True).start()
 

@@ -1112,3 +1112,18 @@ def test_48_the_custom_api_tab_does_not_suggest_another_providers_model(desktop,
     dialog = SettingsDialog(email=None, model=model, active_provider=provider)
     assert dialog._model_input.text() == shown
     dialog.deleteLater()
+
+
+def test_49_closing_settings_while_it_looks_for_models(desktop, monkeypatch):
+    from PyQt6 import sip
+
+    closed, errors = threading.Event(), []
+    monkeypatch.setattr(threading, "excepthook", lambda args: errors.append(args.exc_value))
+    monkeypatch.setattr("opendive.settings.discover_local_models", lambda _base: closed.wait(5) and ["llava"])
+    dialog = SettingsDialog(email=None, model="m")
+    dialog._on_detect_local_models()
+    search, = (t for t in threading.enumerate() if t.name == "opendive-local-detect")
+    sip.delete(dialog)
+    closed.set()
+    search.join(5)
+    assert not search.is_alive() and errors == []
