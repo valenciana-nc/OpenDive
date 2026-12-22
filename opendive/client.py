@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import os
 import queue
 import re
@@ -836,6 +837,55 @@ def _extract_json_object(text: str) -> dict[str, Any] | None:
     return None
 
 
+_ACTION_KINDS = frozenset(_ACTION_SCHEMA["properties"]["kind"]["enum"])
+
+
+def _number(value: Any, default: float | None) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return default
+    try:
+        number = float(value)
+    except ValueError:
+        return default
+    return number if math.isfinite(number) else default
+
+
+def _key_names(value: Any) -> list[str]:
+    """One name per key. Models also write "enter", "ctrl+l" or ["ctrl+shift+t"]."""
+    names: list[str] = []
+    for part in [value] if isinstance(value, str) else value if isinstance(value, list) else []:
+        if not isinstance(part, (str, int)) or isinstance(part, bool):
+            return []
+        text = str(part)
+        if text == " ":
+            names.append("space")
+        elif len(text.strip()) < 2 or "+" not in text:
+            names.append(text.strip())
+        elif text.strip().endswith("+"):  # "ctrl++" is Ctrl and the plus key
+            names += [*text.strip().rstrip("+").split("+"), "plus"]
+        else:
+            names += text.split("+")
+    names = [n.strip() for n in names]
+    return names[:5] if all(names) else []
+
+
+def _clean_action(raw: Any) -> dict[str, Any] | None:
+    """Return the action with every field in its expected type, or None when it cannot be carried out."""
+    if not isinstance(raw, dict) or not isinstance(raw.get("kind"), str) or raw["kind"] not in _ACTION_KINDS:
+        return None
+    text, label = (str(v) if isinstance(v, (str, int, float)) else "" for v in (raw.get("text"), raw.get("label")))
+    action = dict(raw, text=text, label=label, keys=_key_names(raw.get("keys")))
+    for name in ("x", "y", "x2", "y2"):
+        action[name] = _number(raw.get(name), -1.0)
+    amount = _number(raw.get("amount"), None)
+    action["amount"] = None if amount is None else int(amount)
+    for name in ("clear_first", "confirm"):
+        action[name] = str(raw.get(name)).strip().lower() == "true"
+    if (action["kind"] == "key" and not action["keys"]) or (action["kind"] == "open" and not text.strip()):
+        return None
+    return action
+
+
 def _parse_step(raw: str) -> dict[str, Any]:
     text = _THINK_RE.sub("", raw or "").strip()
     match = _FENCE_RE.match(text)
@@ -850,4 +900,10 @@ def _parse_step(raw: str) -> dict[str, Any]:
     if not isinstance(data, dict) or data.get("kind") not in {"act", "done", "answer", "ask"}:
         raise ClientError("Model returned an invalid decision object.")
     actions = data.get("actions") if isinstance(data.get("actions"), list) else []
-    return {"kind": data["kind"], "say": str(data.get("say") or "").strip(), "actions": actions[:6]}
+    clean: list[dict[str, Any]] = []
+    for raw_action in actions[:6]:
+        action = _clean_action(raw_action)
+        if action is None:
+            break  # later steps may rely on this one, so let the model look at the screen again
+        clean.append(action)
+    return {"kind": data["kind"], "say": str(data.get("say") or "").strip(), "actions": clean}

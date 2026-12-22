@@ -1,6 +1,7 @@
 """One regression test (or more) per bug from the December 2026 audit."""
 from __future__ import annotations
 
+import json
 import os
 import socket
 import sys
@@ -15,7 +16,7 @@ from PyQt6.QtWidgets import QApplication
 import main
 from opendive import hotkeys, safety, win32_input
 from opendive.agent import SkydiveAgent
-from opendive.client import CancelledError, ClientError, CodexClient
+from opendive.client import CancelledError, ClientError, CodexClient, _parse_step
 from opendive.ui import ComputerUseOverlay, GhostCursor
 from tests.test_opendive import _FakeCapture, _FakeDriver
 
@@ -395,3 +396,33 @@ def test_13_ready_providers(clean_env):
     assert CodexClient().ready and CodexClient()._api_key == "g"
     clean_env("OPENDIVE_PROVIDER", "claude_cli")
     assert CodexClient().ready
+
+
+def parsed(*actions):
+    return _parse_step(json.dumps(act(*actions)))["actions"]
+
+
+@pytest.mark.parametrize("keys,expected", [
+    ("enter", ["enter"]), ("ctrl+l", ["ctrl", "l"]), (["ctrl+shift+t"], ["ctrl", "shift", "t"]), (["ctrl", "l"], ["ctrl", "l"]),
+    ("ctrl++", ["ctrl", "plus"]), (["+"], ["+"]), (" ", ["space"]), ([5], ["5"]),
+])
+def test_14_keys_are_understood_in_every_common_form(keys, expected):
+    assert parsed({"kind": "key", "keys": keys})[0]["keys"] == expected
+
+
+def test_14_wrong_types_are_repaired():
+    action, = parsed({"kind": "type", "text": 42, "label": 7, "x": "120", "y": None, "clear_first": "true", "amount": "x"})
+    assert (action["text"], action["label"], action["x"], action["y"]) == ("42", "7", 120.0, -1.0)
+    assert action["clear_first"] is True and action["amount"] is None
+
+
+@pytest.mark.parametrize("bad", ["click", None, {"kind": "press"}, {"kind": ["click"]}, {"kind": "key", "keys": {}},
+                                 {"kind": "key", "keys": [None]}, {"kind": "open", "text": ""}])
+def test_14_a_step_that_makes_no_sense_ends_the_batch(bad):
+    good = {"kind": "click", "x": 5, "y": 5}
+    assert len(parsed(good, bad, {"kind": "type", "text": "x"})) == 1
+
+
+def test_14_non_finite_coordinates_are_not_clicked():
+    raw = '{"kind": "act", "say": "", "actions": [{"kind": "click", "x": Infinity, "y": NaN, "amount": Infinity}]}'
+    assert _parse_step(raw)["actions"][0]["x"] == -1.0
