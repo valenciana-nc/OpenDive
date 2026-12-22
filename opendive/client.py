@@ -220,6 +220,10 @@ class ClientError(RuntimeError):
     pass
 
 
+class UnreadableReply(ClientError):
+    """The model answered, but not in the format it was asked for. Asking again usually helps."""
+
+
 class CancelledError(RuntimeError):
     pass
 
@@ -619,7 +623,7 @@ class CodexClient:
                 raise ClientError(f"Claude CLI failed: {detail}")
             text = result_text or "\n".join(assistant_chunks).strip()
             if not text:
-                raise ClientError("Claude CLI returned an empty response.")
+                raise UnreadableReply("Claude CLI returned an empty response.")
             return text
         except subprocess.TimeoutExpired as exc:
             proc.kill()
@@ -843,11 +847,11 @@ def _read_sse_text(resp: requests.Response, abort: Callable[[], bool]) -> str:
             raise ClientError(f"Model error: {str(msg)[:300]}")
         text = _extract_output(payload).strip()
         if not text:
-            raise ClientError("Model returned an empty response.")
+            raise UnreadableReply("Model returned an empty response.")
         return text
     text = "".join(deltas).strip() or " ".join(done).strip()
     if not text:
-        raise ClientError("Model returned an empty response.")
+        raise UnreadableReply("Model returned an empty response.")
     return text
 
 
@@ -928,9 +932,9 @@ def _parse_step(raw: str) -> dict[str, Any]:
     except ValueError as exc:
         data = _extract_json_object(text)
         if data is None:
-            raise ClientError(f"Model returned non-JSON output: {raw[:200]}") from exc
+            raise UnreadableReply(f"Model returned non-JSON output: {raw[:200]}") from exc
     if not isinstance(data, dict) or data.get("kind") not in {"act", "done", "answer", "ask"}:
-        raise ClientError("Model returned an invalid decision object.")
+        raise UnreadableReply("Model returned an invalid decision object.")
     actions = data.get("actions") if isinstance(data.get("actions"), list) else []
     clean: list[dict[str, Any]] = []
     for raw_action in actions[:6]:

@@ -10,7 +10,7 @@ from typing import Any, Callable
 
 from . import safety, win32_input
 from .capture import Frame, ScreenCapture, frame_diff
-from .client import CancelledError, CodexClient
+from .client import CancelledError, CodexClient, UnreadableReply
 
 log = logging.getLogger("opendive.agent")
 
@@ -130,6 +130,7 @@ class SkydiveAgent:
         started, steps, total_actions = time.monotonic(), 0, 0
         deadline = started + self.timeout_s
         note, last_sig, last_probe, stalled, active_cu = "", None, None, 0, False
+        unreadable = 0  # model replies in a row that made no sense
         launcher: str | None = None  # text typed into the Run box or Windows search so far
         # Where the pointer should be. Set from the first action to the end of the run, so moving the
         # mouse stops the agent during keyboard steps and while the model is thinking too.
@@ -192,6 +193,15 @@ class SkydiveAgent:
                 except CancelledError:
                     check_cancel()  # say which of the three it was
                     raise
+                except UnreadableReply as exc:
+                    unreadable += 1
+                    if unreadable > 2:
+                        raise
+                    log.warning("Asking the model again: %s", type(exc).__name__)
+                    if unreadable == 1:
+                        note = f"{note} Your last reply could not be read. Return exactly one JSON object.".strip()
+                    continue
+                unreadable = 0
                 check_cancel()
                 kind, say, actions = dec["kind"], dec["say"], dec["actions"]
                 if kind in {"done", "answer", "ask"}:

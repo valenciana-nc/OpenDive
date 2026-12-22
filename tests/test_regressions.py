@@ -18,7 +18,9 @@ import main
 import opendive
 from opendive import auth, hotkeys, safety, win32_input
 from opendive.agent import RunReport, SkydiveAgent
-from opendive.client import CancelledError, ClientError, CodexClient, _parse_step, claude_command
+from opendive.client import (
+    CancelledError, ClientError, CodexClient, UnreadableReply, _parse_step, claude_command,
+)
 from opendive.ui import ComputerUseOverlay, GhostCursor
 from tests.test_opendive import _FakeCapture, _FakeDriver
 
@@ -735,3 +737,24 @@ def test_30_the_sign_in_is_renewed_once_per_request(clean_env, monkeypatch):
     session.post.side_effect = [http_reply(401), http_reply(503, headers=AT_ONCE), http_reply(200, SAY_HI)]
     assert CodexClient(session=session).decide("hi", b"jpg")["say"] == "Hi"
     assert renewals == [False, True, False]
+
+
+@pytest.mark.parametrize("raw", ["", "Sure! I will click it.", '{"kind": "dance"}', "[1, 2]"])
+def test_31_a_reply_in_the_wrong_format_is_recognised(raw):
+    with pytest.raises(UnreadableReply):
+        _parse_step(raw)
+
+
+def test_31_one_unreadable_reply_does_not_end_the_task():
+    click = act({"kind": "click", "x": 5, "y": 5})
+    agent = make_agent(click, UnreadableReply("x"), UnreadableReply("x"), DONE)
+    assert agent.run("click it").ok
+    notes = [call.kwargs["note"] for call in agent.client.decide.call_args_list]
+    assert "could not be read" not in notes[1] and notes[2] == notes[3]
+    assert notes[2].startswith("Executed: ") and notes[2].count("could not be read") == 1
+
+
+def test_31_a_model_that_never_answers_properly_still_fails():
+    agent = make_agent(*[UnreadableReply("Model returned an empty response.")] * 5)
+    report = agent.run("click it")
+    assert report.status == "failed" and "empty" in report.reply and agent.client.decide.call_count == 3
