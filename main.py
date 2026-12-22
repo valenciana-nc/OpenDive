@@ -6,6 +6,7 @@ import ctypes
 import json
 import logging
 from logging.handlers import RotatingFileHandler
+import os
 import sys
 import threading
 import time
@@ -137,11 +138,22 @@ def _release_single_instance_mutex(handle: int | None) -> None:
         kernel32.CloseHandle(ctypes.c_void_p(handle))
 
 
+def _log_uncaught(exc_type, exc, tb) -> None:
+    """Log an error nothing else handled. Without such a hook PyQt ends the app on any error in a slot."""
+    if issubclass(exc_type, (KeyboardInterrupt, SystemExit)):
+        sys.__excepthook__(exc_type, exc, tb)
+        return
+    log.critical("Unexpected error", exc_info=(exc_type, exc, tb))
+
+
 def _run_desktop(model: str | None, *, base_url: str | None = None, live_window: str | None = None) -> int:
     mutex = _acquire_single_instance_mutex()
     if mutex == 0:
         log.info("OpenDive is already running; exiting duplicate instance.")
         return 0
+    previous_hooks = sys.excepthook, threading.excepthook
+    sys.excepthook = _log_uncaught
+    threading.excepthook = lambda args: _log_uncaught(args.exc_type, args.exc_value, args.exc_traceback)
     enable_dpi_awareness()
     if live_window is None:
         setup_windows_app(ROOT, ICON_PATH)
@@ -161,6 +173,7 @@ def _run_desktop(model: str | None, *, base_url: str | None = None, live_window:
     class DesktopController(QObject):
         sig_state = pyqtSignal(str)
         sig_status = pyqtSignal(str)
+        sig_notice = pyqtSignal(str)
         sig_reply = pyqtSignal(str, bool)
         sig_cu = pyqtSignal(bool)
         sig_capture = pyqtSignal(str)
@@ -214,6 +227,7 @@ def _run_desktop(model: str | None, *, base_url: str | None = None, live_window:
 
             self.sig_state.connect(self._set_state)
             self.sig_status.connect(self._show_status)
+            self.sig_notice.connect(self._show_notice)
             self.sig_reply.connect(self._on_reply)
             self.sig_cu.connect(self._on_computer_use)
             self.sig_capture.connect(self._on_capture)
@@ -315,7 +329,7 @@ def _run_desktop(model: str | None, *, base_url: str | None = None, live_window:
                 dlg.orb_color_changed.connect(self._set_orb_color)
                 dlg.speak_replies_toggled.connect(self._set_speak_replies)
                 dlg.listen_on_start_toggled.connect(
-                    lambda on: save_env({"OPENDIVE_VOICE_LISTEN": "1" if on else "0"}))
+                    lambda on: self._save({"OPENDIVE_VOICE_LISTEN": "1" if on else "0"}))
                 dlg.finished.connect(self._settings_closed)
                 self._settings = dlg
                 self._refresh_account()
@@ -330,36 +344,48 @@ def _run_desktop(model: str | None, *, base_url: str | None = None, live_window:
                 self._settings.deleteLater()
                 self._settings = None
 
+        def _save(self, updates: dict[str, str], done=None) -> None:
+            """Save settings. With ``done``, also switch to the new provider and show done() as the status."""
+            problem = ""
+            try:
+                save_env(updates)
+            except OSError as exc:
+                log.warning("Could not save settings: %s", exc)
+                problem = f"Settings not saved ({exc.strerror or exc}). They last until you quit."
+                os.environ.update(updates)
+            if done is not None:
+                self._refresh_account()
+            if problem:
+                self._show_notice(problem)
+            elif done is not None:
+                self._show_status(done())
+
         def _set_orb_color(self, name: str) -> None:
             name = set_orb_color(name)
             self._orb.refresh_colors()
             if self._settings is not None:
                 self._settings.set_orb_color(name)
-            save_env({"OPENDIVE_ORB_COLOR": name})
+            self._save({"OPENDIVE_ORB_COLOR": name})
 
         def _set_speak_replies(self, on: bool) -> None:
             self._speak_replies = bool(on)
             if not on:
                 self._speaker.stop()
-            save_env({"OPENDIVE_SPEAK_REPLIES": "1" if on else "0"})
+            self._save({"OPENDIVE_SPEAK_REPLIES": "1" if on else "0"})
 
         def _use_chatgpt_provider(self) -> None:
             updates = {"OPENDIVE_PROVIDER": "chatgpt", "OPENDIVE_USE_API_KEY": "0", "OPENDIVE_USE_LOCAL": "0"}
             if self._client._is_custom_compat() or not self._client.uses_chatgpt or "/" in self._client.model:
                 updates["OPENDIVE_MODEL"] = DEFAULT_MODEL
-            save_env(updates)
-            self._refresh_account()
-            self._show_status(f"Switched to {self._client.provider_summary}.")
+            self._save(updates, lambda: f"Switched to {self._client.provider_summary}.")
 
         def _save_claude_cli_provider(self, model_id: str) -> None:
-            save_env({
+            self._save({
                 "OPENDIVE_PROVIDER": "claude_cli",
                 "OPENDIVE_MODEL": model_id,
                 "OPENDIVE_USE_API_KEY": "0",
                 "OPENDIVE_USE_LOCAL": "0",
-            })
-            self._refresh_account()
-            self._show_status(f"Connected Claude subscription: {self._client.provider_summary}.")
+            }, lambda: f"Connected Claude subscription: {self._client.provider_summary}.")
 
         def _save_preset_api_provider(self, provider: str, api_key: str, model_id: str) -> None:
             key_var = {
@@ -367,38 +393,32 @@ def _run_desktop(model: str | None, *, base_url: str | None = None, live_window:
                 "gemini": "GEMINI_API_KEY",
                 "grok": "XAI_API_KEY",
             }.get(provider, "OPENAI_API_KEY")
-            save_env({
+            self._save({
                 key_var: api_key,
                 "OPENDIVE_PROVIDER": provider,
                 "OPENDIVE_MODEL": model_id,
                 "OPENDIVE_USE_API_KEY": "1",
                 "OPENDIVE_USE_LOCAL": "0",
-            })
-            self._refresh_account()
-            self._show_status(f"Connected {self._client.provider_summary}.")
+            }, lambda: f"Connected {self._client.provider_summary}.")
 
         def _save_local_provider(self, base_url: str, model_id: str) -> None:
-            save_env({
+            self._save({
                 "OPENDIVE_PROVIDER": "local",
                 "OPENDIVE_API_BASE_URL": base_url,
                 "OPENDIVE_MODEL": model_id,
                 "OPENDIVE_USE_LOCAL": "1",
                 "OPENDIVE_USE_API_KEY": "0",
-            })
-            self._refresh_account()
-            self._show_status(f"Connected local model: {self._client.provider_summary}.")
+            }, lambda: f"Connected local model: {self._client.provider_summary}.")
 
         def _save_api_provider(self, api_key: str, base_url: str, model_id: str) -> None:
-            save_env({
+            self._save({
                 "OPENDIVE_PROVIDER": "api",
                 "OPENAI_API_KEY": api_key,
                 "OPENDIVE_API_BASE_URL": base_url,
                 "OPENDIVE_MODEL": model_id,
                 "OPENDIVE_USE_API_KEY": "1",
                 "OPENDIVE_USE_LOCAL": "0",
-            })
-            self._refresh_account()
-            self._show_status(f"Saved API provider: {self._client.provider_summary}.")
+            }, lambda: f"Saved API provider: {self._client.provider_summary}.")
 
         def _set_dark_mode(self, dark: bool) -> None:
             self._dark = bool(dark)
@@ -407,7 +427,7 @@ def _run_desktop(model: str | None, *, base_url: str | None = None, live_window:
             self._card.set_dark_mode(self._dark)
             if self._settings is not None:
                 self._settings.set_dark_mode(self._dark)
-            save_env({"OPENDIVE_THEME": "dark" if self._dark else "light"})
+            self._save({"OPENDIVE_THEME": "dark" if self._dark else "light"})
 
         def _set_state(self, state: str) -> None:
             self._orb.set_state(state)
@@ -667,6 +687,9 @@ def _run_desktop(model: str | None, *, base_url: str | None = None, live_window:
             if auto_hide_ms > 0 and text:
                 self._hide_timer.start(auto_hide_ms)
 
+        def _show_notice(self, text: str) -> None:
+            self._show_status(text, auto_hide_ms=8000)
+
         def _on_speech_done(self) -> None:
             if not self._busy and not self._transcribing:
                 self._voice.set_paused(False)
@@ -776,9 +799,16 @@ def _run_desktop(model: str | None, *, base_url: str | None = None, live_window:
 
     controller = DesktopController()
     app.aboutToQuit.connect(controller.cleanup)
+
+    def report_uncaught(exc_type, exc, tb) -> None:
+        _log_uncaught(exc_type, exc, tb)
+        controller.sig_notice.emit("Something went wrong. The log has the details.")
+
+    sys.excepthook = report_uncaught
     try:
         return app.exec()
     finally:
+        sys.excepthook, threading.excepthook = previous_hooks
         _release_single_instance_mutex(mutex)
         mutex = None
 

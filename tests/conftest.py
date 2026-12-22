@@ -52,6 +52,7 @@ def desktop(monkeypatch):
 
     def instead_of_event_loop(*_args):
         rig.c = sys._getframe(1).f_locals["controller"]
+        rig.excepthook = sys.excepthook
         return 0
 
     monkeypatch.setattr(QApplication, "exec", instead_of_event_loop)

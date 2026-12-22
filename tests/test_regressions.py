@@ -12,6 +12,7 @@ import pytest
 from PyQt6.QtCore import QEvent, QRect
 from PyQt6.QtWidgets import QApplication
 
+import main
 from opendive import hotkeys, safety, win32_input
 from opendive.agent import SkydiveAgent
 from opendive.client import CancelledError, CodexClient
@@ -339,3 +340,22 @@ def test_11_resolution_change_after_a_monitor_change_is_safe(kind, slot_errors):
         assert overlay._windows[0].geometry() == QRect(0, 0, 1280, 720)
     finally:
         overlay.close()
+
+
+def test_12_settings_that_cannot_be_saved_do_not_close_the_app(desktop, monkeypatch, slot_errors):
+    monkeypatch.setattr(main, "save_env", MagicMock(side_effect=OSError(28, "No space left on device")))
+    monkeypatch.setenv("OPENDIVE_THEME", "light")
+    desktop.c._orb.dark_mode_toggled.emit(True)
+    assert slot_errors == [] and "No space left" in desktop.c._orb._status_text
+    assert os.environ["OPENDIVE_THEME"] == "dark"  # still applies for this session
+
+
+def test_12_an_unexpected_error_is_logged_and_shown(desktop, monkeypatch, caplog):
+    monkeypatch.setattr(sys, "excepthook", desktop.excepthook)
+
+    def broken():
+        raise RuntimeError("boom")
+
+    desktop.c._orb.stop_requested.connect(broken)
+    desktop.c._orb.stop_requested.emit()  # without a hook, PyQt ends the process here
+    assert "boom" in caplog.text and "went wrong" in desktop.c._orb._status_text
