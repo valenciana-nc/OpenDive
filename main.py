@@ -265,7 +265,7 @@ def _run_desktop(model: str | None, *, base_url: str | None = None, live_window:
             self._setup_hotkeys()
             if env_bool("OPENDIVE_VOICE_LISTEN", False) and self._voice.available():
                 self._set_hands_free(True)
-            if not auth.is_signed_in() and not self._client._use_api_key:
+            if not self._client.ready:
                 self._show_status("Right-click for Settings to add a provider", auto_hide_ms=4500)
 
         def _follow_orb(self) -> None:
@@ -283,7 +283,7 @@ def _run_desktop(model: str | None, *, base_url: str | None = None, live_window:
                 self._client.provider_summary
                 + (f" ({email})" if email and self._client.uses_chatgpt else "")
             )
-            connected = bool(email or self._client._use_api_key)
+            connected = self._client.ready
             if self._tray is not None:
                 self._tray.setToolTip(f"OpenDive · Active: {summary}" if connected else "OpenDive")
                 self._sync_tray_auth(email)

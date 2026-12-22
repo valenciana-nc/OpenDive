@@ -15,7 +15,7 @@ from PyQt6.QtWidgets import QApplication
 import main
 from opendive import hotkeys, safety, win32_input
 from opendive.agent import SkydiveAgent
-from opendive.client import CancelledError, CodexClient
+from opendive.client import CancelledError, ClientError, CodexClient
 from opendive.ui import ComputerUseOverlay, GhostCursor
 from tests.test_opendive import _FakeCapture, _FakeDriver
 
@@ -359,3 +359,39 @@ def test_12_an_unexpected_error_is_logged_and_shown(desktop, monkeypatch, caplog
     desktop.c._orb.stop_requested.connect(broken)
     desktop.c._orb.stop_requested.emit()  # without a hook, PyQt ends the process here
     assert "boom" in caplog.text and "went wrong" in desktop.c._orb._status_text
+
+
+@pytest.fixture
+def clean_env(monkeypatch):
+    for name in list(os.environ):
+        if name.startswith("OPENDIVE_") or name.endswith("_API_KEY"):
+            monkeypatch.delenv(name)
+    return monkeypatch.setenv
+
+
+@pytest.mark.parametrize("provider", ["claude", "gemini", "grok"])
+def test_13_a_missing_key_is_never_replaced_by_another_providers(provider, clean_env):
+    clean_env("OPENDIVE_PROVIDER", provider)
+    clean_env("OPENAI_API_KEY", "sk-openai")
+    session = MagicMock()
+    client = CodexClient(session=session)
+    assert not client.ready and not client.uses_chatgpt
+    with pytest.raises(ClientError, match="key in Settings"):
+        client.decide("hi", b"jpg")
+    session.post.assert_not_called()
+
+
+def test_13_a_custom_api_without_a_key_does_not_fall_back_to_chatgpt(clean_env):
+    clean_env("OPENDIVE_PROVIDER", "api")
+    clean_env("OPENDIVE_API_BASE_URL", "https://example.com/v1")
+    client = CodexClient(session=MagicMock())
+    with pytest.raises(ClientError, match="custom API key"):
+        client.decide("hi", b"jpg")
+
+
+def test_13_ready_providers(clean_env):
+    clean_env("OPENDIVE_PROVIDER", "gemini")
+    clean_env("GEMINI_API_KEY", "g")
+    assert CodexClient().ready and CodexClient()._api_key == "g"
+    clean_env("OPENDIVE_PROVIDER", "claude_cli")
+    assert CodexClient().ready

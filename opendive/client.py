@@ -50,6 +50,9 @@ GROK_MODELS: tuple[str, ...] = (
 )
 
 
+KEY_PROVIDERS = {"claude": "Claude", "gemini": "Gemini", "grok": "Grok", "api": "custom API"}
+
+
 def is_anthropic_base_url(value: str) -> bool:
     raw = (value or "").strip().rstrip("/")
     if not raw:
@@ -299,22 +302,22 @@ class CodexClient:
                 return
             if explicit_provider == "claude":
                 self._provider = "claude"
-                self._api_key = env("ANTHROPIC_API_KEY") or self._api_key
+                self._api_key = env("ANTHROPIC_API_KEY")  # never another provider's key
                 self._base_url = ANTHROPIC_BASE
                 self._use_anthropic = True
-                self._use_api_key = bool(self._api_key)
+                self._use_api_key = True
                 return
             if explicit_provider == "gemini":
                 self._provider = "gemini"
-                self._api_key = env("GEMINI_API_KEY") or self._api_key
+                self._api_key = env("GEMINI_API_KEY")
                 self._base_url = GEMINI_OPENAI_BASE
-                self._use_api_key = bool(self._api_key)
+                self._use_api_key = True
                 return
             if explicit_provider == "grok":
                 self._provider = "grok"
-                self._api_key = env("XAI_API_KEY") or self._api_key
+                self._api_key = env("XAI_API_KEY")
                 self._base_url = XAI_BASE
-                self._use_api_key = bool(self._api_key)
+                self._use_api_key = True
                 return
             if explicit_provider == "chatgpt":
                 self._provider = "chatgpt"
@@ -331,7 +334,7 @@ class CodexClient:
             )
             self._use_api_key = (
                 self._use_local
-                or (explicit_provider == "api" and bool(self._api_key))
+                or explicit_provider == "api"
                 or (env_bool("OPENDIVE_USE_API_KEY", False) and bool(self._api_key))
                 or (self._explicit_base_url is not None and bool(self._api_key))
             )
@@ -349,6 +352,13 @@ class CodexClient:
     def active_provider(self) -> str:
         with self._lock:
             return self._provider
+
+    @property
+    def ready(self) -> bool:
+        """Whether the selected provider has what it needs to answer."""
+        with self._lock:
+            provider, key = self._provider, self._api_key
+        return bool(key) if provider in KEY_PROVIDERS else provider != "chatgpt" or auth.is_signed_in()
 
     @property
     def uses_chatgpt(self) -> bool:
@@ -429,6 +439,8 @@ class CodexClient:
     ) -> dict[str, Any]:
         abort = should_abort or (lambda: False)
         model, effort, fast, use_api_key, api_key, base_url, provider = self._snapshot()
+        if provider in KEY_PROVIDERS and not api_key:
+            raise ClientError(f"Add your {KEY_PROVIDERS[provider]} key in Settings, or choose another provider.")
         prompt = f"Goal: {goal}" + (f"\nActive window: {window_title}" if window_title else "") + (f"\nLast step: {note}" if note else "")
         b64_jpeg = base64.b64encode(jpeg).decode("ascii")
         if provider == "claude_cli":
