@@ -1025,3 +1025,9 @@ def test_43_no_pillow_with_known_vulnerabilities():
     pinned = [line for line in (opendive.ROOT / "installer" / "windows-x64.txt").read_text().splitlines()
               if line.startswith("pillow")]
     assert allowed == ["Pillow>=13,<14"] and pinned == ["pillow==13.0.0"]
+
+
+def test_44_retired_models_are_not_offered():
+    offered = {*opendive.client.CLAUDE_MODELS, *opendive.client.GEMINI_MODELS, *opendive.client.GROK_MODELS}
+    assert not any(name.startswith(("gemini-2", "grok-2", "claude-sonnet-4", "claude-opus-4")) for name in offered)
+    assert {"claude-sonnet-5-6", "gemini-3.8-flash", "grok-4.7"} <= offered

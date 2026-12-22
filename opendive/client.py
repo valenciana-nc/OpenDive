@@ -38,19 +38,16 @@ LOCAL_PRESETS: tuple[tuple[str, str], ...] = (
     ("llama.cpp", "http://localhost:8080/v1"),
 )
 CLAUDE_MODELS: tuple[str, ...] = (
-    "claude-sonnet-4-6",
-    "claude-opus-4-6",
-    "claude-haiku-4-5",
+    "claude-sonnet-5-6",
+    "claude-opus-5-6",
+    "claude-haiku-5-5",
 )
 GEMINI_MODELS: tuple[str, ...] = (
-    "gemini-2.5-flash",
-    "gemini-2.5-pro",
-    "gemini-2.5-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-3.5-flash-lite",
 )
 GROK_MODELS: tuple[str, ...] = (
-    "grok-4",
-    "grok-4-fast-non-reasoning",
-    "grok-2-vision-1212",
+    "grok-4.7",
 )
 
 
