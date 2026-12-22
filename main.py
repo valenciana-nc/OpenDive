@@ -130,6 +130,38 @@ def _acquire_single_instance_mutex(name: str = "Local\\OpenDive.Desktop.SingleIn
     return int(handle)
 
 
+SHOW_EVENT = "Local\\OpenDive.Desktop.Show"
+
+
+def _event_api():
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateEventW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_bool, ctypes.c_wchar_p]
+    kernel32.OpenEventW.argtypes = [ctypes.c_uint32, ctypes.c_bool, ctypes.c_wchar_p]
+    kernel32.CreateEventW.restype = kernel32.OpenEventW.restype = ctypes.c_void_p
+    kernel32.SetEvent.argtypes = kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    return kernel32
+
+
+def _create_show_event(name: str = SHOW_EVENT) -> int | None:
+    """An event that a second launch signals to ask this one to show itself."""
+    if sys.platform != "win32":
+        return None
+    return _event_api().CreateEventW(None, False, False, name)
+
+
+def _signal_show_event(name: str = SHOW_EVENT) -> bool:
+    if sys.platform != "win32":
+        return False
+    kernel32 = _event_api()
+    handle = kernel32.OpenEventW(0x0002, False, name)  # EVENT_MODIFY_STATE
+    if not handle:
+        return False
+    try:
+        return bool(kernel32.SetEvent(handle))
+    finally:
+        kernel32.CloseHandle(handle)
+
+
 def _release_single_instance_mutex(handle: int | None) -> None:
     if handle and sys.platform == "win32":
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -149,7 +181,8 @@ def _log_uncaught(exc_type, exc, tb) -> None:
 def _run_desktop(model: str | None, *, base_url: str | None = None, live_window: str | None = None) -> int:
     mutex = _acquire_single_instance_mutex()
     if mutex == 0:
-        log.info("OpenDive is already running; exiting duplicate instance.")
+        log.info("OpenDive is already running; asking it to show the orb.")
+        _signal_show_event()
         return 0
     previous_hooks = sys.excepthook, threading.excepthook
     sys.excepthook = _log_uncaught
@@ -261,6 +294,7 @@ def _run_desktop(model: str | None, *, base_url: str | None = None, live_window:
                 self._orb.move(g.center().x() - self._orb.width() // 2, g.top() + 12)
             self._orb.show()
             self._setup_tray()
+            self._setup_show_event()
             self._refresh_account()
             self._setup_hotkeys()
             if env_bool("OPENDIVE_VOICE_LISTEN", False) and self._voice.available():
@@ -465,6 +499,20 @@ def _run_desktop(model: str | None, *, base_url: str | None = None, live_window:
         def _show_orb(self) -> None:
             self._orb.show()
             self._orb.raise_()
+
+        def _setup_show_event(self) -> None:
+            self._show_event = _create_show_event()
+            self._show_notifier = None
+            if self._show_event:
+                from PyQt6.QtCore import QWinEventNotifier
+
+                self._show_notifier = QWinEventNotifier(self._show_event, self)
+                self._show_notifier.activated.connect(self._launched_again)
+
+        def _launched_again(self, *_args) -> None:
+            self._show_orb()
+            if not self._busy:
+                self._show_status("Already running, right here", auto_hide_ms=3000)
 
         def _setup_hotkeys(self) -> None:
             self._listener = None
@@ -785,6 +833,10 @@ def _run_desktop(model: str | None, *, base_url: str | None = None, live_window:
             self._voice.close()
             if self._listener is not None:
                 self._listener.stop()
+            if self._show_notifier is not None:
+                self._show_notifier.setEnabled(False)
+                _event_api().CloseHandle(self._show_event)
+                self._show_notifier = None
             self._overlay.close()
             self._cursor.close()
             self._pill.hide()

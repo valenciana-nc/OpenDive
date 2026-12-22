@@ -541,3 +541,17 @@ def test_20_hotkey_brings_back_a_hidden_orb(desktop, bar_was_open):
     assert orb.isVisible() and orb._chat_open
     desktop.c.sig_toggle_chat.emit()
     assert orb.isVisible() and not orb._chat_open
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="needs Windows")
+def test_21_a_second_launch_shows_the_running_app(desktop, monkeypatch):
+    orb = desktop.c._orb
+    orb.hide()
+    monkeypatch.setattr(main, "_acquire_single_instance_mutex", lambda *_a: 0)
+    monkeypatch.setattr(main, "_signal_show_event", lambda send=main._signal_show_event: send(main.SHOW_EVENT))
+    assert main._run_desktop(None) == 0
+    end = time.monotonic() + 3
+    while not orb.isVisible() and time.monotonic() < end:
+        desktop.app.processEvents()
+        time.sleep(0.01)
+    assert orb.isVisible() and "Already running" in orb._status_text

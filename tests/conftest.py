@@ -19,6 +19,7 @@ each test, so the fixtures' ``deleteLater()`` calls actually take
 effect. It is a no-op for tests that never created a QApplication.
 """
 
+import os
 import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -39,6 +40,8 @@ def desktop(monkeypatch):
 
     rig = SimpleNamespace(c=None, keys={}, saved=[], app=QApplication.instance() or QApplication([]))
     monkeypatch.setattr(main, "_acquire_single_instance_mutex", lambda *_a: None)
+    monkeypatch.setattr(main, "SHOW_EVENT", f"Local\\OpenDive.Test.{os.getpid()}")
+    monkeypatch.setattr(main, "_create_show_event", lambda create=main._create_show_event: create(main.SHOW_EVENT))
     monkeypatch.setattr(main, "setup_windows_app", lambda *_a: [])
     monkeypatch.setattr(main, "warm_up_voice", lambda: None)
     monkeypatch.setattr(main, "Speaker", MagicMock)
