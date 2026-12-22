@@ -11,7 +11,7 @@ import time
 import webbrowser
 from ctypes import wintypes
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 log = logging.getLogger("opendive.win32")
 
@@ -502,14 +502,18 @@ def _resolve_app_path(app_name: str) -> str | None:
 def launch(target: str) -> None:
     """Safely launch an http(s) URL, ms-settings URI, file, or executable without a shell."""
     value = str(target or "").strip()
-    if not value or any(ch in value for ch in _SHELL_META):
+    if not value or any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
         raise ValueError("Invalid or unsafe launch target.")
     parsed = urlsplit(value)
     scheme = parsed.scheme.lower()
     if scheme in _WEB_SCHEMES:
-        if not parsed.netloc or not webbrowser.open(value, new=0, autoraise=True):
+        # "&" is normal in a web address and never reaches a shell. Escape only what could end the address early.
+        address = "".join(quote(ch) if ch in ' "<>\\^`{|}' else ch for ch in value)
+        if not parsed.netloc or not webbrowser.open(address, new=0, autoraise=True):
             raise RuntimeError("Could not open web URL.")
         return
+    if any(ch in value for ch in _SHELL_META):
+        raise ValueError("Invalid or unsafe launch target.")
     unquoted = _strip_quotes(value)
     is_explicit_path = Path(unquoted).is_absolute() or ("\\" in unquoted) or ("/" in unquoted)
     if scheme == "ms-settings" or (is_explicit_path and Path(unquoted).exists()):

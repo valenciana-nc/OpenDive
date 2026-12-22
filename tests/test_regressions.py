@@ -211,3 +211,18 @@ def test_06_the_users_escape_still_stops_a_task(desktop):
     desktop.keys["press"](keyboard.Key.esc)
     assert desktop.c._abort.is_set()
     desktop.c._busy = False
+
+
+def test_07_web_addresses_with_several_parameters_open(monkeypatch):
+    opened = []
+    monkeypatch.setattr(win32_input.webbrowser, "open", lambda url, **_kw: opened.append(url) or True)
+    win32_input.launch("https://www.google.com/search?q=a+b&hl=en&tbm=isch#top")
+    win32_input.launch('https://example.com/?q="x y"|z')
+    assert opened == ["https://www.google.com/search?q=a+b&hl=en&tbm=isch#top", "https://example.com/?q=%22x%20y%22%7Cz"]
+
+
+@pytest.mark.parametrize("target", ["https://example.com/\ncalc", "notepad & calc", "", "https://"])
+def test_07_unsafe_targets_are_still_refused(monkeypatch, target):
+    monkeypatch.setattr(win32_input.webbrowser, "open", MagicMock(return_value=True))
+    with pytest.raises((ValueError, RuntimeError)):
+        win32_input.launch(target)
