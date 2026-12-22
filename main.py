@@ -59,11 +59,10 @@ def _run_cli(goal: str, *, model: str | None, base_url: str | None = None, live_
     app = pill = listener = None
 
     def approve_live(reason, summary):
-        nonlocal app, pill, listener
+        nonlocal app, pill
         if not sys.stdin.isatty():
             return False
         if app is None:
-            from pynput import keyboard
             from PyQt6.QtWidgets import QApplication
             from opendive.ui import StatusPill
 
@@ -71,7 +70,6 @@ def _run_cli(goal: str, *, model: str | None, base_url: str | None = None, live_
             app.setQuitOnLastWindowClosed(False)
             pill = StatusPill()
             pill.move(20, 20)
-            listener = hotkeys.listen(lambda key: abort.set() if key == keyboard.Key.esc else None)
         return _approval_box(reason, summary, abort)
 
     def on_event(kind, value):
@@ -97,6 +95,10 @@ def _run_cli(goal: str, *, model: str | None, base_url: str | None = None, live_
         max_steps=env_int("OPENDIVE_MAX_STEPS", 25, minimum=1),
         timeout_s=env_float("OPENDIVE_TIMEOUT_SEC", 180.0, minimum=5.0),
     )
+    try:
+        listener = hotkeys.listen(lambda key: abort.set() if hotkeys.key_name(key) == "esc" else None)
+    except Exception as exc:
+        log.warning("Esc cannot stop this task, use Ctrl+C: %s", exc)
     try:
         report = agent.run(goal, should_abort=should_abort, on_event=on_event)
         print(json.dumps(asdict(report), ensure_ascii=True))

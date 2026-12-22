@@ -863,3 +863,20 @@ def test_36_a_launched_console_program_gets_a_visible_window(monkeypatch):
     options = popen.call_args.kwargs
     assert options["creationflags"] == subprocess.CREATE_NEW_CONSOLE
     assert not options["shell"] and "stdout" not in options  # redirected output would leave the window empty
+
+
+def test_37_escape_stops_a_command_line_task(monkeypatch, capsys):
+    from pynput.keyboard import Key
+
+    listener, keys = MagicMock(), []
+    monkeypatch.setattr(hotkeys, "listen", lambda press: keys.append(press) or listener)
+
+    def run(_agent, _goal, *, should_abort, on_event):
+        keys[0](Key.shift)
+        assert not should_abort()
+        keys[0](Key.esc)
+        return RunReport(not should_abort(), "cancelled", "Stopped by user.")
+
+    monkeypatch.setattr(SkydiveAgent, "run", run)
+    assert main._run_cli("tidy my desktop", model=None) == 1
+    assert "Stopped by user." in capsys.readouterr().out and listener.stop.called
