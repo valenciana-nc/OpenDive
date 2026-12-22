@@ -758,3 +758,16 @@ def test_31_a_model_that_never_answers_properly_still_fails():
     agent = make_agent(*[UnreadableReply("Model returned an empty response.")] * 5)
     report = agent.run("click it")
     assert report.status == "failed" and "empty" in report.reply and agent.client.decide.call_count == 3
+
+
+@pytest.mark.parametrize("ending,status,remembered", [
+    (ClientError("Server is down."), "failed", "[Not finished: Server is down.]"),
+    (CancelledError("Stopped by user."), "cancelled", "[Not finished: Stopped by user.]"),
+    ({"kind": "ask", "say": "Which one?", "actions": []}, "ask", "Which one?"),
+])
+def test_32_an_unfinished_task_is_remembered(ending, status, remembered):
+    agent = make_agent(ending, DONE)
+    assert agent.run("rename the file to notes").status == status
+    assert agent.run("try again").ok
+    history = agent.client.decide.call_args.kwargs["history"]
+    assert [turn["content"][0]["text"] for turn in history] == ["rename the file to notes", remembered]

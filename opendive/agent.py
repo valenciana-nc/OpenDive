@@ -148,8 +148,10 @@ class SkydiveAgent:
                 raise TimeoutError("Task reached its time budget.")
 
         def finish(kind: str, reply: str) -> RunReport:
+            # Remember unfinished tasks too, so that "try again" or "keep going" makes sense to the model.
+            said = reply if kind in {"done", "answer", "ask"} else f"[Not finished: {reply}]"
             history.append({"role": "user", "content": [{"type": "input_text", "text": goal}]})
-            history.append({"role": "assistant", "content": [{"type": "output_text", "text": reply}]})
+            history.append({"role": "assistant", "content": [{"type": "output_text", "text": said}]})
             return RunReport(kind in {"done", "answer"}, kind, reply, steps, total_actions, time.monotonic() - started)
 
         try:
@@ -161,7 +163,7 @@ class SkydiveAgent:
                 action = {"kind": "open", "text": url, "label": f"Open {name}"}
                 reason = safety.check_batch([action], "")
                 if reason and (self.confirm is None or not self.confirm(reason, action["label"])):
-                    return RunReport(False, "ask", f"Confirmation required: {reason}", steps, 0, time.monotonic() - started)
+                    return finish("ask", f"Confirmation required: {reason}")
                 emit("status", f"Opening {name}…")
                 check_cancel()
                 self.driver.launch(url)
@@ -221,7 +223,7 @@ class SkydiveAgent:
                 if sig == last_sig and last_probe is not None and frame_diff(last_probe, frame.probe) < 0.015:
                     stalled += 1
                     if stalled >= 2:
-                        return RunReport(False, "stopped", "Screen did not change after repeating that step.", steps, total_actions, time.monotonic() - started)
+                        return finish("stopped", "Screen did not change after repeating that step.")
                     note = "Previous identical batch caused no visible change; try a different target or shortcut."
                     continue
                 stalled = 0
@@ -235,7 +237,7 @@ class SkydiveAgent:
                 reason = "\n".join(dict.fromkeys(filter(None, reasons)))
                 if reason:
                     if self.confirm is None or not self.confirm(reason, safety.describe_batch(actions, *window[:2])):
-                        return RunReport(False, "ask", f"Confirmation required: {reason}", steps, total_actions, time.monotonic() - started)
+                        return finish("ask", f"Confirmation required: {reason}")
                     if active_cu:
                         expected_cursor = self.driver.cursor_pos()  # the mouse was needed to answer
                     check_cancel()
@@ -260,7 +262,7 @@ class SkydiveAgent:
                             if mid_reason and mid_reason != reasons[idx]:  # not already approved with the batch
                                 summary = safety.describe_batch([action], *window[:2])
                                 if self.confirm is None or not self.confirm(mid_reason, summary):
-                                    return RunReport(False, "ask", f"Confirmation required: {mid_reason}", steps, total_actions, time.monotonic() - started)
+                                    return finish("ask", f"Confirmation required: {mid_reason}")
                                 expected_cursor = self.driver.cursor_pos()  # the mouse was needed to answer
                                 check_cancel()
                             current_hwnd = live_hwnd
@@ -297,14 +299,14 @@ class SkydiveAgent:
                     check_cancel=check_cancel, capture_point=capture_point,
                 )
 
-            return RunReport(False, "stopped", "Reached maximum steps before finishing.", steps, total_actions, time.monotonic() - started)
+            return finish("stopped", "Reached maximum steps before finishing.")
         except CancelledError as exc:
-            return RunReport(False, "cancelled", str(exc), steps, total_actions, time.monotonic() - started)
+            return finish("cancelled", str(exc))
         except TimeoutError as exc:
-            return RunReport(False, "stopped", str(exc), steps, total_actions, time.monotonic() - started)
+            return finish("stopped", str(exc))
         except Exception as exc:
             log.exception("Agent run failed")
-            return RunReport(False, "failed", str(exc), steps, total_actions, time.monotonic() - started)
+            return finish("failed", str(exc))
         finally:
             if active_cu:
                 emit("computer_use", False)
