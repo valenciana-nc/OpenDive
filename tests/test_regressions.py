@@ -1018,3 +1018,10 @@ def test_42_the_idle_orb_repaints_less_often(desktop):
     busy = orb._timer.interval()
     orb.set_state("idle")
     assert orb._timer.interval() > busy
+
+
+def test_43_no_pillow_with_known_vulnerabilities():
+    allowed = [line for line in (opendive.ROOT / "requirements.txt").read_text().splitlines() if line.startswith("Pillow")]
+    pinned = [line for line in (opendive.ROOT / "installer" / "windows-x64.txt").read_text().splitlines()
+              if line.startswith("pillow")]
+    assert allowed == ["Pillow>=13,<14"] and pinned == ["pillow==13.0.0"]
