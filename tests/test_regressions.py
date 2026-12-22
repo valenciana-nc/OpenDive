@@ -1165,3 +1165,14 @@ def test_53_clicking_the_pill_stops_a_spoken_reply(desktop, muted):
     QTest.mouseClick(c._orb, Qt.MouseButton.LeftButton, pos=c._orb._pill_rect().center().toPoint())
     assert c._speaker.stop.called and c._orb.state == "idle"
     assert c._orb.muted == muted and not c._orb.hands_free
+
+
+def test_54_a_choice_in_settings_beats_the_command_line(desktop, clean_env, monkeypatch):
+    c = desktop.c
+    monkeypatch.setattr(main, "save_env", lambda updates: [clean_env(*item) for item in updates.items()])
+    c._client._explicit_model, c._client._explicit_base_url = "from-command-line", "http://localhost:1/v1"
+    c._set_speak_replies(False)  # an unrelated setting changes nothing
+    c._refresh_account()
+    assert c._client.model == "from-command-line"
+    c._save_preset_api_provider("gemini", "key", "gemini-3.8-flash")
+    assert (c._client.model, c._client.active_provider) == ("gemini-3.8-flash", "gemini")

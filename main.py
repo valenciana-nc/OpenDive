@@ -433,11 +433,16 @@ def _run_desktop(
                 problem = f"Settings not saved ({exc.strerror or exc}). They last until you quit."
                 os.environ.update(updates)
             if done is not None:
-                self._refresh_account()
+                self._provider_chosen()
             if problem:
                 self._show_notice(problem)
             elif done is not None:
                 self._show_status(done())
+
+        def _provider_chosen(self) -> None:
+            if live_window is None:  # in live mode --model names the live model, which Settings does not cover
+                self._client.forget_command_line()
+            self._refresh_account()
 
         def _set_orb_color(self, name: str) -> None:
             name = set_orb_color(name)
@@ -876,7 +881,10 @@ def _run_desktop(
 
         def _on_login_result(self, ok: bool, message: str) -> None:
             self._logging_in = False
-            self._refresh_account()
+            if ok:
+                self._provider_chosen()
+            else:
+                self._refresh_account()
             self._show_status(message, auto_hide_ms=3500)
             if self._settings is not None:
                 self._settings.on_login_result(ok, message, self._account_email())
