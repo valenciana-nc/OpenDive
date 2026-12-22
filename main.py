@@ -574,8 +574,6 @@ def _run_desktop(model: str | None, *, base_url: str | None = None, live_window:
 
         def _set_hands_free(self, enabled: bool) -> None:
             if not enabled:
-                if self._busy:
-                    self._cancel()
                 self._discard_voice()
             error = ""
             try:
@@ -586,7 +584,8 @@ def _run_desktop(model: str | None, *, base_url: str | None = None, live_window:
                 ok = False
                 error = f"Mic error: {exc}"
             self._orb.set_hands_free(ok)
-            self._show_status(error or ("Listening…" if ok else ""), auto_hide_ms=5500 if error else 1600)
+            if error or not self._busy:  # a running task keeps its own status
+                self._show_status(error or ("Listening…" if ok else ""), auto_hide_ms=5500 if error else 1600)
 
         def _on_muted(self, muted: bool) -> None:
             if muted:

@@ -589,3 +589,12 @@ def test_23_speaking_up_interrupts_a_reply_when_enabled(desktop, on):
     if on:
         c._on_speech_barge_in()
         assert c._speaker.stop.called and c._orb.state == "listening"
+
+
+def test_24_turning_hands_free_off_leaves_the_task_running(desktop):
+    c = desktop.c
+    c._busy = True
+    c._show_status("Opening Notepad")
+    c._set_hands_free(False)
+    assert not c._abort.is_set() and c._orb._status_text == "Opening Notepad" and not c._orb.hands_free
+    c._busy = False
