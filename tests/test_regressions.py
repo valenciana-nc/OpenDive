@@ -18,6 +18,7 @@ import main
 import opendive
 from opendive import auth, hotkeys, safety, win32_input
 from opendive.agent import RunReport, SkydiveAgent
+from opendive.live import LiveRun
 from opendive.client import (
     CancelledError, ClientError, CodexClient, UnreadableReply, _parse_step, claude_command,
 )
@@ -779,3 +780,25 @@ def test_33_the_approval_box_stays_on_top(desktop, monkeypatch):
     assert main._approval_box("This sends a message.", "Click Send", threading.Event())
     flags = boxes[0].windowFlags()
     assert flags & Qt.WindowType.WindowStaysOnTopHint and flags & Qt.WindowType.Dialog
+
+
+def test_34_time_spent_on_an_approval_is_not_charged_to_the_task():
+    delete = act({"kind": "click", "x": 5, "y": 5, "label": "Delete repository"})
+    agent = make_agent(delete, DONE, confirm=lambda *_a: time.sleep(1.2) or True)
+    agent.timeout_s = 1.0
+    assert agent.run("delete it").ok
+
+
+def test_34_live_mode_also_pauses_its_clock_for_questions():
+    run = LiveRun(SimpleNamespace(timeout_s=0.2), "goal", lambda: False, None)
+
+    def slow_answer(text):
+        time.sleep(0.3)
+        run.check()  # the capture feed keeps checking while the question is open
+        return text
+
+    assert run.ask(slow_answer, "yes") == "yes"
+    run.check()
+    time.sleep(0.25)
+    with pytest.raises(TimeoutError):
+        run.check()

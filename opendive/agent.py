@@ -147,6 +147,15 @@ class SkydiveAgent:
             if time.monotonic() >= deadline:
                 raise TimeoutError("Task reached its time budget.")
 
+        def allowed(reason: str, summary: str) -> bool:
+            """Ask the user. The time they take to answer does not count toward the time limit."""
+            nonlocal deadline
+            asked = time.monotonic()
+            try:
+                return self.confirm is not None and self.confirm(reason, summary)
+            finally:
+                deadline += time.monotonic() - asked
+
         def finish(kind: str, reply: str) -> RunReport:
             # Remember unfinished tasks too, so that "try again" or "keep going" makes sense to the model.
             said = reply if kind in {"done", "answer", "ask"} else f"[Not finished: {reply}]"
@@ -162,7 +171,7 @@ class SkydiveAgent:
                 steps = 1
                 action = {"kind": "open", "text": url, "label": f"Open {name}"}
                 reason = safety.check_batch([action], "")
-                if reason and (self.confirm is None or not self.confirm(reason, action["label"])):
+                if reason and not allowed(reason, action["label"]):
                     return finish("ask", f"Confirmation required: {reason}")
                 emit("status", f"Opening {name}…")
                 check_cancel()
@@ -236,7 +245,7 @@ class SkydiveAgent:
                 reasons = safety.batch_reasons(actions, *window, typed=launcher)
                 reason = "\n".join(dict.fromkeys(filter(None, reasons)))
                 if reason:
-                    if self.confirm is None or not self.confirm(reason, safety.describe_batch(actions, *window[:2])):
+                    if not allowed(reason, safety.describe_batch(actions, *window[:2])):
                         return finish("ask", f"Confirmation required: {reason}")
                     if active_cu:
                         expected_cursor = self.driver.cursor_pos()  # the mouse was needed to answer
@@ -261,7 +270,7 @@ class SkydiveAgent:
                             mid_reason = safety.check_action(action, *window, typed=launcher)
                             if mid_reason and mid_reason != reasons[idx]:  # not already approved with the batch
                                 summary = safety.describe_batch([action], *window[:2])
-                                if self.confirm is None or not self.confirm(mid_reason, summary):
+                                if not allowed(mid_reason, summary):
                                     return finish("ask", f"Confirmation required: {mid_reason}")
                                 expected_cursor = self.driver.cursor_pos()  # the mouse was needed to answer
                                 check_cancel()

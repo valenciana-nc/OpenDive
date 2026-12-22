@@ -20,15 +20,29 @@ class LiveRun:
     def __init__(self, agent, goal, abort, emit):
         self.agent, self.goal, self.abort, self.emit = agent, goal, abort, emit
         self.started = time.monotonic()
+        self.asked, self.waited = None, 0.0  # when the open question was asked, and time spent on earlier ones
         self.steps = self.actions = 0
         self.cursor = None
         self.target = None
 
+    def ask(self, prompt, *args):
+        """Ask the user. The time they take to answer does not count toward the time limit."""
+        self.asked = time.monotonic()
+        try:
+            return prompt(*args)
+        finally:
+            self.waited += time.monotonic() - self.asked
+            self.asked = None
+
+    def check_time(self):
+        now = time.monotonic() if self.asked is None else self.asked
+        if now - self.started - self.waited >= self.agent.timeout_s:
+            raise TimeoutError("Task reached its time budget.")
+
     def check(self):
         if self.abort():
             raise CancelledError("Stopped by user.")
-        if time.monotonic() - self.started >= self.agent.timeout_s:
-            raise TimeoutError("Task reached its time budget.")
+        self.check_time()
         if self.cursor is not None:
             check_input()
             if self.agent.driver.user_moved_mouse(self.cursor):
@@ -59,8 +73,7 @@ class LiveRun:
         while not self.target.active():
             if self.abort():
                 raise CancelledError("Stopped by user.")
-            if time.monotonic() - self.started >= self.agent.timeout_s:
-                raise TimeoutError("Task reached its time budget.")
+            self.check_time()
             if time.monotonic() >= end:
                 raise ScopeError("The approved window did not receive focus.")
             time.sleep(0.02)
@@ -78,7 +91,7 @@ class LiveRun:
             reason = (f"Allow live capture and single clicks or keys in this test window?\n"
                       f"Send the goal and changing window images to OpenAI {session.model}. "
                       "API charges may apply. Press Esc or move your mouse to stop.")
-            approved = self.agent.confirm and self.agent.confirm(reason, label)
+            approved = self.agent.confirm and self.ask(self.agent.confirm, reason, label)
             self.check()
             if not approved:
                 return self.report("ask", "Live capture was not approved.")
@@ -147,7 +160,8 @@ class LiveRun:
             waited = 0.0
             if reason:
                 asked = time.monotonic()
-                allowed = self.agent.confirm and feed.confirm(self.agent.confirm, reason, safety.describe(action))
+                allowed = self.agent.confirm and self.ask(
+                    feed.confirm, self.agent.confirm, reason, safety.describe(action))
                 if not allowed:
                     if self.abort():
                         raise CancelledError("Stopped by user.")
