@@ -45,7 +45,7 @@ The Settings popup is the only window OpenDive has. It has three sections:
 
 - **Provider**: sign in with ChatGPT, connect a **Local model** (Ollama, LM Studio, or llama.cpp with built-in model detection and no API key required), or save an OpenAI-compatible API key, base URL and model (OpenAI, OpenRouter, xAI, Gemini).
 - **Appearance**: light or dark theme, and the orb color (purple, blue, teal, green, pink or orange).
-- **Voice**: start hands-free listening at launch, and speak replies aloud.
+- **Voice**: start hands-free listening at launch, speak replies aloud, and interrupt spoken replies by talking (with headphones).
 
 Choices are saved to `.env` and apply right away.
 

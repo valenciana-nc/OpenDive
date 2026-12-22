@@ -233,6 +233,7 @@ def _run_desktop(model: str | None, *, base_url: str | None = None, live_window:
             self._tray_auth_action = None
             self._speaker = Speaker()
             self._speak_replies = env_bool("OPENDIVE_SPEAK_REPLIES", False)
+            self._barge_in = env_bool("OPENDIVE_BARGE_IN", False)
             self._dark = env("OPENDIVE_THEME", "light").lower() == "dark"
             set_orb_color(env("OPENDIVE_ORB_COLOR", "purple").lower())
             self._client = CodexClient(model=model, base_url=base_url)
@@ -350,6 +351,7 @@ def _run_desktop(model: str | None, *, base_url: str | None = None, live_window:
                     orb_color=env("OPENDIVE_ORB_COLOR", "purple").lower(),
                     speak_replies=self._speak_replies,
                     listen_on_start=env_bool("OPENDIVE_VOICE_LISTEN", False),
+                    barge_in=self._barge_in,
                 )
                 dlg.setWindowIcon(icon)
                 dlg.chatgpt_login_requested.connect(self._start_login)
@@ -364,6 +366,7 @@ def _run_desktop(model: str | None, *, base_url: str | None = None, live_window:
                 dlg.speak_replies_toggled.connect(self._set_speak_replies)
                 dlg.listen_on_start_toggled.connect(
                     lambda on: self._save({"OPENDIVE_VOICE_LISTEN": "1" if on else "0"}))
+                dlg.barge_in_toggled.connect(self._set_barge_in)
                 dlg.finished.connect(self._settings_closed)
                 self._settings = dlg
                 self._refresh_account()
@@ -406,6 +409,10 @@ def _run_desktop(model: str | None, *, base_url: str | None = None, live_window:
             if not on:
                 self._speaker.stop()
             self._save({"OPENDIVE_SPEAK_REPLIES": "1" if on else "0"})
+
+        def _set_barge_in(self, on: bool) -> None:
+            self._barge_in = bool(on)
+            self._save({"OPENDIVE_BARGE_IN": "1" if on else "0"})
 
         def _use_chatgpt_provider(self) -> None:
             updates = {"OPENDIVE_PROVIDER": "chatgpt", "OPENDIVE_USE_API_KEY": "0", "OPENDIVE_USE_LOCAL": "0"}
@@ -764,6 +771,8 @@ def _run_desktop(model: str | None, *, base_url: str | None = None, live_window:
             self._orb.flash_done(ok and not self._abort.is_set())
             if will_speak:
                 self._set_state(FloatingOrb.SPEAKING)
+                if self._barge_in:
+                    self._voice.set_paused(False)
                 self._speaker.speak(text, on_done=self.sig_speech_done.emit)
 
         def _on_global_escape(self) -> None:

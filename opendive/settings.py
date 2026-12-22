@@ -68,12 +68,13 @@ class SettingsDialog(QDialog):
     orb_color_changed = pyqtSignal(str)
     speak_replies_toggled = pyqtSignal(bool)
     listen_on_start_toggled = pyqtSignal(bool)
+    barge_in_toggled = pyqtSignal(bool)
     _local_models_ready = pyqtSignal(object, str)
 
     def __init__(
         self, *, email: str | None, model: str, provider_summary: str = "", active_provider: str = "chatgpt",
         dark: bool = False, orb_color: str = "purple", speak_replies: bool = False, listen_on_start: bool = False,
-        parent: QWidget | None = None,
+        barge_in: bool = False, parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._dark = bool(dark)
@@ -121,6 +122,7 @@ class SettingsDialog(QDialog):
         self.set_orb_color(orb_color)
         self._speak.setChecked(bool(speak_replies))
         self._listen.setChecked(bool(listen_on_start))
+        self._barge.setChecked(bool(barge_in))
         self._apply_theme()
         self.show_section(0)
 
@@ -456,8 +458,12 @@ class SettingsDialog(QDialog):
         self._listen.toggled.connect(self.listen_on_start_toggled.emit)
         self._speak = QCheckBox("Speak replies aloud")
         self._speak.toggled.connect(self.speak_replies_toggled.emit)
+        self._barge = QCheckBox("Let me interrupt spoken replies by talking (use headphones)")
+        self._barge.setToolTip("With loudspeakers, OpenDive would hear its own voice and interrupt itself.")
+        self._barge.toggled.connect(self.barge_in_toggled.emit)
         voice_col.addWidget(self._listen)
         voice_col.addWidget(self._speak)
+        voice_col.addWidget(self._barge)
         col.addWidget(voice)
 
         hotkey = env("OPENDIVE_HOTKEY", "ctrl+shift+space").title()

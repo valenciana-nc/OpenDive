@@ -571,3 +571,21 @@ def test_22_questions_are_spoken_like_answers(desktop, status, declined, spoken)
     c._agent.run = run
     c._run_worker("pay the bill")
     assert c._speaker.speak.called == spoken
+
+
+@pytest.mark.parametrize("on", [False, True])
+def test_23_speaking_up_interrupts_a_reply_when_enabled(desktop, on):
+    c = desktop.c
+    c._open_settings()
+    c._settings._barge.setChecked(on)
+    assert c._barge_in == on and ({"OPENDIVE_BARGE_IN": "1"} in desktop.saved) == on
+    c._settings.hide()
+    c._speak_replies = True
+    c._orb.set_hands_free(True)
+    c._voice.set_paused(True)  # as during a task
+    c._on_reply("A long spoken answer.", True)
+    assert c._orb.state == "speaking" and c._voice._paused == (not on)
+    c._speaker.stop.reset_mock()
+    if on:
+        c._on_speech_barge_in()
+        assert c._speaker.stop.called and c._orb.state == "listening"
