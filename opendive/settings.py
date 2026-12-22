@@ -4,15 +4,17 @@ The floating orb is the whole app; this window is the only place to change how i
 """
 from __future__ import annotations
 
+import threading
+
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtGui import QFont
 from PyQt6.QtWidgets import (
-    QButtonGroup, QCheckBox, QDialog, QFormLayout, QFrame, QHBoxLayout, QLabel, QLineEdit,
-    QPushButton, QStackedWidget, QVBoxLayout, QWidget,
+    QButtonGroup, QCheckBox, QComboBox, QDialog, QFormLayout, QFrame, QHBoxLayout, QLabel, QLineEdit,
+    QPushButton, QScrollArea, QStackedWidget, QVBoxLayout, QWidget,
 )
 
 from . import DEFAULT_MODEL, env
-from .client import validate_base_url
+from .client import LOCAL_PRESETS, discover_local_models, is_local_base_url, validate_base_url
 from .lava import ORB_COLORS, tint
 from .style import TOKENS, theme_qss
 from .win32_input import apply_window_theme
@@ -42,16 +44,18 @@ def _btn(text: str, kind: str = "") -> QPushButton:
 
 
 class SettingsDialog(QDialog):
-    """Settings for the orb: ChatGPT or API-key provider, theme, orb color and voice options."""
+    """Settings for the orb: ChatGPT, local model or API-key provider, theme, orb color and voice options."""
 
     chatgpt_login_requested = pyqtSignal()
     chatgpt_use_requested = pyqtSignal()
     chatgpt_logout_requested = pyqtSignal()
+    local_provider_saved = pyqtSignal(str, str)  # base_url, model
     api_key_saved = pyqtSignal(str, str, str)  # api_key, base_url, model
     dark_mode_toggled = pyqtSignal(bool)
     orb_color_changed = pyqtSignal(str)
     speak_replies_toggled = pyqtSignal(bool)
     listen_on_start_toggled = pyqtSignal(bool)
+    _local_models_ready = pyqtSignal(object, str)
 
     def __init__(
         self, *, email: str | None, model: str, provider_summary: str = "", dark: bool = False,
@@ -61,8 +65,10 @@ class SettingsDialog(QDialog):
         super().__init__(parent)
         self._dark = bool(dark)
         self._login_pending = False
+        self._detecting_local = False
         self.setWindowTitle("OpenDive settings")
-        self.setFixedWidth(520)
+        self.setFixedWidth(540)
+        self._local_models_ready.connect(self._on_local_models_ready)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(22, 20, 22, 22)
@@ -107,9 +113,14 @@ class SettingsDialog(QDialog):
     # ----- pages ------------------------------------------------------------------------------
 
     def _provider_page(self, model: str) -> QWidget:
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setMaximumHeight(520)
         page = QWidget()
         col = QVBoxLayout(page)
-        col.setContentsMargins(0, 0, 0, 0)
+        col.setContentsMargins(0, 0, 6, 0)
         col.setSpacing(12)
 
         cg, cg_col = _card("ChatGPT", "Use your ChatGPT subscription without an API key.")
@@ -131,7 +142,60 @@ class SettingsDialog(QDialog):
         cg_col.addLayout(row)
         col.addWidget(cg)
 
-        ak, ak_col = _card("API key", "Connect OpenAI or a compatible service such as OpenRouter.")
+        loc, loc_col = _card(
+            "Local model",
+            "Run offline with Ollama, LM Studio, or llama.cpp using a vision-capable model (no API key needed).",
+        )
+        preset_row = QHBoxLayout()
+        preset_row.setSpacing(6)
+        self._local_preset_btns: dict[str, QPushButton] = {}
+        for pname, purl in LOCAL_PRESETS:
+            pbtn = _btn(pname, "Tab")
+            pbtn.clicked.connect(lambda _=False, u=purl: self._select_local_preset(u))
+            self._local_preset_btns[pname] = pbtn
+            preset_row.addWidget(pbtn)
+        preset_row.addStretch()
+        loc_col.addLayout(preset_row)
+
+        existing_base = env("OPENDIVE_API_BASE_URL")
+        local_default_url = existing_base if is_local_base_url(existing_base) else LOCAL_PRESETS[0][1]
+        local_default_model = model if is_local_base_url(existing_base) else ""
+        lform = QFormLayout()
+        lform.setSpacing(8)
+        self._local_base_input = QLineEdit(local_default_url)
+        self._local_base_input.setPlaceholderText("http://localhost:11434/v1")
+        url_row = QHBoxLayout()
+        url_row.setSpacing(6)
+        url_row.addWidget(self._local_base_input, 1)
+        self._detect_btn = _btn("Detect")
+        self._detect_btn.clicked.connect(self._on_detect_local_models)
+        url_row.addWidget(self._detect_btn)
+        lform.addRow("Server URL", url_row)
+
+        self._local_model_combo = QComboBox()
+        self._local_model_combo.setEditable(True)
+        self._local_model_combo.lineEdit().setPlaceholderText("e.g. qwen2.5vl:7b, gemma3:12b, llama3.2-vision")
+        if local_default_model:
+            self._local_model_combo.addItem(local_default_model)
+            self._local_model_combo.setCurrentText(local_default_model)
+        lform.addRow("Model", self._local_model_combo)
+        loc_col.addLayout(lform)
+
+        self._local_msg = QLabel("")
+        self._local_msg.setTextFormat(Qt.TextFormat.PlainText)
+        self._local_msg.setWordWrap(True)
+        self._local_msg.hide()
+        loc_col.addWidget(self._local_msg)
+
+        local_save_row = QHBoxLayout()
+        local_save_row.addStretch()
+        local_save = _btn("Use local model", "PrimaryBtn")
+        local_save.clicked.connect(self._on_save_local)
+        local_save_row.addWidget(local_save)
+        loc_col.addLayout(local_save_row)
+        col.addWidget(loc)
+
+        ak, ak_col = _card("API key", "Connect OpenAI or a compatible service such as OpenRouter, xAI, or Gemini.")
         form = QFormLayout()
         form.setSpacing(8)
         self._key_input = QLineEdit(env("OPENAI_API_KEY"))
@@ -145,10 +209,10 @@ class SettingsDialog(QDialog):
         self._show_btn.toggled.connect(self._toggle_key)
         key_row.addWidget(self._show_btn)
         form.addRow("API key", key_row)
-        self._base_input = QLineEdit(env("OPENDIVE_API_BASE_URL"))
+        self._base_input = QLineEdit("" if is_local_base_url(existing_base) else existing_base)
         self._base_input.setPlaceholderText("https://api.openai.com/v1 (optional)")
         form.addRow("Base URL", self._base_input)
-        self._model_input = QLineEdit(model or DEFAULT_MODEL)
+        self._model_input = QLineEdit(DEFAULT_MODEL if is_local_base_url(existing_base) else (model or DEFAULT_MODEL))
         self._model_input.setPlaceholderText(DEFAULT_MODEL)
         form.addRow("Model", self._model_input)
         ak_col.addLayout(form)
@@ -165,7 +229,8 @@ class SettingsDialog(QDialog):
         ak_col.addLayout(save_row)
         col.addWidget(ak)
         col.addStretch()
-        return page
+        scroll.setWidget(page)
+        return scroll
 
     def _appearance_page(self) -> QWidget:
         page = QWidget()
@@ -258,10 +323,19 @@ class SettingsDialog(QDialog):
             QPushButton#Swatch {{ color: transparent; border-radius: 17px; padding: 0; border: 2px solid transparent; }}
             QPushButton#Swatch:checked {{ border: 3px solid {t["ink"]}; }}
             QCheckBox {{ spacing: 8px; padding: 3px 0; }}
+            QComboBox {{ background: {t["raised"]}; border: 1px solid {t["line"]}; border-radius: 10px;
+                padding: 6px 10px; color: {t["ink"]}; }}
+            QComboBox:focus {{ border-color: {t["muted"]}; }}
+            QComboBox::drop-down {{ border: none; width: 22px; }}
+            QComboBox QAbstractItemView {{ background: {t["raised"]}; color: {t["ink"]};
+                border: 1px solid {t["line"]}; selection-background-color: {t["selected"]}; }}
+            QScrollArea, QScrollArea > QWidget > QWidget {{ background: transparent; border: none; }}
             {swatch_css}
         """)
         self._theme.button(1 if self._dark else 0).setChecked(True)
-        self._api_msg.setStyleSheet(f"color: {'#e1caff' if self._dark else '#622099'}; font-size: 8.5pt;")
+        msg_css = f"color: {'#e1caff' if self._dark else '#622099'}; font-size: 8.5pt;"
+        self._api_msg.setStyleSheet(msg_css)
+        self._local_msg.setStyleSheet(msg_css)
         if self.isVisible():
             apply_window_theme(self, self._dark)
 
@@ -322,15 +396,92 @@ class SettingsDialog(QDialog):
         self._key_input.setEchoMode(QLineEdit.EchoMode.Normal if visible else QLineEdit.EchoMode.Password)
         self._show_btn.setText("Hide" if visible else "Show")
 
+    def _select_local_preset(self, url: str) -> None:
+        self._local_base_input.setText(url)
+        self._on_detect_local_models()
+
+    def _on_detect_local_models(self) -> None:
+        if self._detecting_local:
+            return
+        base = self._local_base_input.text().strip().rstrip("/")
+        if not is_local_base_url(base):
+            self._local_msg.setText("Server URL must point to localhost (e.g. http://localhost:11434/v1).")
+            self._local_msg.show()
+            return
+        err = validate_base_url(base)
+        if err:
+            self._local_msg.setText(err)
+            self._local_msg.show()
+            return
+        self._detecting_local = True
+        self._detect_btn.setEnabled(False)
+        self._local_msg.setText(f"Detecting models at {base}…")
+        self._local_msg.show()
+
+        def _probe() -> None:
+            try:
+                models = discover_local_models(base)
+                self._local_models_ready.emit(models, "")
+            except Exception as exc:
+                self._local_models_ready.emit([], str(exc))
+
+        threading.Thread(target=_probe, name="opendive-local-detect", daemon=True).start()
+
+    def _on_local_models_ready(self, models: list[str], error: str) -> None:
+        self._detecting_local = False
+        self._detect_btn.setEnabled(True)
+        if error:
+            self._local_msg.setText(error)
+            self._local_msg.show()
+            return
+        current = self._local_model_combo.currentText().strip()
+        self._local_model_combo.clear()
+        if models:
+            self._local_model_combo.addItems(models)
+            if current in models:
+                self._local_model_combo.setCurrentText(current)
+            else:
+                self._local_model_combo.setCurrentIndex(0)
+            self._local_msg.setText(f"Found {len(models)} local model{'s' if len(models) != 1 else ''}. Pick a vision-capable model.")
+        else:
+            if current:
+                self._local_model_combo.setCurrentText(current)
+            self._local_msg.setText("Connected, but no models are loaded yet. Pull or load a vision model first.")
+        self._local_msg.show()
+
+    def _on_save_local(self) -> None:
+        base = self._local_base_input.text().strip().rstrip("/")
+        model = self._local_model_combo.currentText().strip()
+        if not is_local_base_url(base):
+            self._local_msg.setText("Server URL must point to localhost (e.g. http://localhost:11434/v1).")
+            self._local_msg.show()
+            return
+        err = validate_base_url(base)
+        if err:
+            self._local_msg.setText(err)
+            self._local_msg.show()
+            return
+        if not model:
+            self._local_msg.setText("Select or enter a local model name first.")
+            self._local_msg.show()
+            return
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in model):
+            self._local_msg.setText("Model name contains invalid control characters.")
+            self._local_msg.show()
+            return
+        self._local_msg.setText(f"Saved. Local model {model} is now active.")
+        self._local_msg.show()
+        self.local_provider_saved.emit(base, model)
+
     def _on_save_api(self) -> None:
         key = self._key_input.text().strip()
         base = self._base_input.text().strip().rstrip("/")
         model = self._model_input.text().strip() or DEFAULT_MODEL
-        if not key:
+        if not key and not is_local_base_url(base):
             self._api_msg.setText("Enter an API key first.")
             self._api_msg.show()
             return
-        if not key.isascii() or any(ord(ch) < 32 or ord(ch) == 127 for ch in key):
+        if key and (not key.isascii() or any(ord(ch) < 32 or ord(ch) == 127 for ch in key)):
             self._api_msg.setText("API key must contain only standard ASCII characters.")
             self._api_msg.show()
             return

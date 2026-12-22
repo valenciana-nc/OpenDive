@@ -18,6 +18,24 @@ CODEX_URL = "https://chatgpt.com/backend-api/codex/responses"
 API_URL = "https://api.openai.com/v1/responses"
 OPENAI_BASE = "https://api.openai.com/v1"
 RETRYABLE = frozenset({429, 500, 502, 503, 504})
+LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+LOCAL_PRESETS: tuple[tuple[str, str], ...] = (
+    ("Ollama", "http://localhost:11434/v1"),
+    ("LM Studio", "http://localhost:1234/v1"),
+    ("llama.cpp", "http://localhost:8080/v1"),
+)
+
+
+def is_local_base_url(value: str) -> bool:
+    raw = (value or "").strip().rstrip("/")
+    if not raw:
+        return False
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return False
+    scheme, host = parsed.scheme.lower(), (parsed.hostname or "").lower()
+    return scheme in {"http", "https"} and host in LOCAL_HOSTS and bool(parsed.netloc)
 
 
 def validate_base_url(value: str) -> str | None:
@@ -31,9 +49,51 @@ def validate_base_url(value: str) -> str | None:
     if parsed.username or parsed.password:
         return "Base URL must not include embedded credentials."
     scheme, host = parsed.scheme.lower(), (parsed.hostname or "").lower()
-    if (scheme == "https" and parsed.netloc) or (scheme == "http" and host in {"localhost", "127.0.0.1", "::1"} and parsed.netloc):
+    if (scheme == "https" and parsed.netloc) or (scheme == "http" and host in LOCAL_HOSTS and parsed.netloc):
         return None
     return "Base URL must use HTTPS (or HTTP on localhost)."
+
+
+def discover_local_models(base_url: str, *, api_key: str = "", timeout: float = 2.5) -> list[str]:
+    """Query an OpenAI-compatible local server (/v1/models, plus Ollama /api/tags fallback) for installed models."""
+    raw = (base_url or "").strip().rstrip("/")
+    if not is_local_base_url(raw):
+        raise ClientError("Local server URL must point to localhost (e.g. http://localhost:11434/v1).")
+    err = validate_base_url(raw)
+    if err:
+        raise ClientError(err)
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    models_url = raw[:-len("/chat/completions")] + "/models" if raw.endswith("/chat/completions") else f"{raw}/models"
+    found: list[str] = []
+    last_exc: Exception | None = None
+    try:
+        resp = requests.get(models_url, headers=headers, timeout=timeout)
+        if resp.status_code == 200:
+            payload = resp.json()
+            for item in (payload.get("data") or ()) if isinstance(payload, dict) else ():
+                if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"].strip():
+                    found.append(item["id"].strip())
+    except (requests.RequestException, ValueError) as exc:
+        last_exc = exc
+
+    if not found:
+        parsed = urlsplit(raw)
+        tags_url = f"{parsed.scheme}://{parsed.netloc}/api/tags"
+        try:
+            resp = requests.get(tags_url, headers=headers, timeout=timeout)
+            if resp.status_code == 200:
+                payload = resp.json()
+                for item in (payload.get("models") or ()) if isinstance(payload, dict) else ():
+                    if isinstance(item, dict) and isinstance(item.get("name"), str) and item["name"].strip():
+                        found.append(item["name"].strip())
+                last_exc = None
+        except (requests.RequestException, ValueError) as exc:
+            if last_exc is None:
+                last_exc = exc
+
+    if not found and last_exc is not None:
+        raise ClientError(f"Could not reach local server at {raw}. Make sure it is running.") from last_exc
+    return sorted(dict.fromkeys(found))
 
 SYSTEM_PROMPT = (
     "You are OpenDive, a blazing-fast Windows voice & computer-use assistant. "
@@ -98,11 +158,13 @@ class CodexClient:
         model: str | None = None,
         effort: str | None = None,
         fast: bool | None = None,
+        base_url: str | None = None,
         session: requests.Session | None = None,
     ) -> None:
         self._explicit_model = model
         self._explicit_effort = effort
         self._explicit_fast = fast
+        self._explicit_base_url = base_url.strip().rstrip("/") if base_url else None
         self._injected_session = session
         self._tls = threading.local()
         self._lock = threading.RLock()
@@ -134,12 +196,32 @@ class CodexClient:
             self.effort = self._explicit_effort or env("OPENDIVE_EFFORT", DEFAULT_EFFORT)
             self.fast = env_bool("OPENDIVE_FAST", True) if self._explicit_fast is None else self._explicit_fast
             self._api_key = env("OPENAI_API_KEY")
-            self._base_url = env("OPENDIVE_API_BASE_URL").rstrip("/")
-            self._use_api_key = env_bool("OPENDIVE_USE_API_KEY", False) and bool(self._api_key)
+            self._base_url = (
+                self._explicit_base_url
+                if self._explicit_base_url is not None
+                else env("OPENDIVE_API_BASE_URL").rstrip("/")
+            )
+            explicit_local = self._explicit_base_url is not None and is_local_base_url(self._explicit_base_url)
+            self._use_local = (
+                explicit_local
+                or (
+                    (env_bool("OPENDIVE_USE_LOCAL", False) or env_bool("OPENDIVE_USE_API_KEY", False))
+                    and is_local_base_url(self._base_url)
+                )
+            )
+            self._use_api_key = (
+                self._use_local
+                or (env_bool("OPENDIVE_USE_API_KEY", False) and bool(self._api_key))
+                or (self._explicit_base_url is not None and bool(self._api_key))
+            )
 
     @property
     def provider_summary(self) -> str:
         with self._lock:
+            if self._use_local:
+                parsed = urlsplit(self._base_url)
+                host = parsed.netloc or parsed.hostname or "localhost"
+                return f"{self.model} · Local ({host})"
             if self._use_api_key:
                 host = urlsplit(self._base_url).hostname if self._base_url else "OpenAI"
                 return f"{self.model} · API ({host or 'OpenAI'})"
@@ -169,7 +251,12 @@ class CodexClient:
                 url = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
             else:
                 url = API_URL
-            return url, {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+            headers = {"Content-Type": "application/json"}
+            if api_key and not is_local_base_url(base_url):
+                headers["Authorization"] = f"Bearer {api_key}"
+            elif api_key and is_local_base_url(base_url) and not env_bool("OPENDIVE_USE_LOCAL", False):
+                headers["Authorization"] = f"Bearer {api_key}"
+            return url, headers
         token, account_id = auth.get_credentials(force_refresh=force_refresh)
         headers = {
             "Authorization": f"Bearer {token}", "Content-Type": "application/json",
@@ -190,14 +277,18 @@ class CodexClient:
         data_url = f"data:image/jpeg;base64,{base64.b64encode(jpeg).decode('ascii')}"
         if is_custom:
             msgs: list[dict[str, Any]] = [
-                {"role": "system", "content": SYSTEM_PROMPT + "\nReturn JSON matching:\n" + json.dumps(STEP_SCHEMA)},
+                {"role": "system", "content": SYSTEM_PROMPT + "\nReturn ONLY valid JSON matching:\n" + json.dumps(STEP_SCHEMA)},
             ]
             for h in list(history or ())[-8:]:
                 txt = " ".join(c.get("text", "") for c in (h.get("content") or ()) if isinstance(c, dict))
                 if txt:
                     msgs.append({"role": h.get("role", "user"), "content": txt})
             msgs.append({"role": "user", "content": [{"type": "text", "text": prompt}, {"type": "image_url", "image_url": {"url": data_url}}]})
-            body: dict[str, Any] = {"model": model, "messages": msgs}
+            body: dict[str, Any] = {
+                "model": model,
+                "messages": msgs,
+                "response_format": {"type": "json_object"},
+            }
             return _parse_step(self._stream_request(body, abort, use_api_key=use_api_key, api_key=api_key, base_url=base_url))
 
         items = list(history or ())[-8:] + [{
@@ -220,6 +311,8 @@ class CodexClient:
         if use_api_key is None or api_key is None or base_url is None:
             _, _, _, use_api_key, api_key, base_url = self._snapshot()
         sess = self._get_session()
+        is_local = is_local_base_url(base_url)
+        req_timeout = (5, 180) if is_local else (8, 60)
         refreshed, transient_failures, last_err = False, 0, None
         for _ in range(7):
             if abort():
@@ -229,7 +322,7 @@ class CodexClient:
             )
             headers["X-Client-Request-Id"] = uuid.uuid4().hex
             try:
-                with sess.post(url, headers=headers, json=body, timeout=(8, 60), stream=True) as resp:
+                with sess.post(url, headers=headers, json=body, timeout=req_timeout, stream=True) as resp:
                     with self._lock:
                         self._active_resp = resp
                     try:
@@ -249,12 +342,15 @@ class CodexClient:
                         if resp.status_code == 400 and "reasoning" in body and "reasoning" in err_lower:
                             body = {k: v for k, v in body.items() if k != "reasoning"}
                             continue
+                        if resp.status_code in {400, 422} and "response_format" in body and ("response_format" in err_lower or "json_object" in err_lower or "format" in err_lower):
+                            body = {k: v for k, v in body.items() if k != "response_format"}
+                            continue
                         if resp.status_code in {401, 403}:
                             if use_api_key:
                                 raise ClientError(f"API key unauthorized (HTTP {resp.status_code}). Check your API key and permissions.")
                             raise ClientError("ChatGPT sign-in expired or unauthorized. Sign in again.")
                         if resp.status_code in RETRYABLE:
-                            last_err = ClientError(f"OpenAI temporary error (HTTP {resp.status_code}).")
+                            last_err = ClientError(f"Model server temporary error (HTTP {resp.status_code}).")
                             raw_ra = resp.headers.get("Retry-After")
                             try:
                                 delay = max(0.1, min(5.0, float(raw_ra))) if raw_ra else 0.5 * (2**transient_failures)
@@ -270,7 +366,12 @@ class CodexClient:
             except (requests.RequestException, TimeoutError) as exc:
                 if abort():
                     raise CancelledError("Stopped by user.") from exc
-                last_err = ClientError(f"Network error contacting OpenAI: {exc}")
+                if is_local and isinstance(exc, requests.ConnectionError):
+                    raise ClientError(
+                        f"Could not connect to local model server at {base_url}. Make sure Ollama, LM Studio, or your local server is running."
+                    ) from exc
+                target = f"local server ({base_url})" if is_local else "OpenAI"
+                last_err = ClientError(f"Network error contacting {target}: {exc}")
                 delay = 0.5 * (2**transient_failures)
                 transient_failures += 1
             if transient_failures >= 3:
@@ -371,17 +472,34 @@ def _read_sse_text(resp: requests.Response, abort: Callable[[], bool]) -> str:
 
 
 _FENCE_RE = re.compile(r"^```[a-zA-Z0-9_-]*\s*\n?(.*?)\n?```$", re.DOTALL)
+_THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+
+
+def _extract_json_object(text: str) -> dict[str, Any] | None:
+    decoder = json.JSONDecoder()
+    idx = text.find("{")
+    while idx != -1:
+        try:
+            obj, _ = decoder.raw_decode(text, idx)
+            if isinstance(obj, dict) and obj.get("kind") in {"act", "done", "answer", "ask"}:
+                return obj
+        except ValueError:
+            pass
+        idx = text.find("{", idx + 1)
+    return None
 
 
 def _parse_step(raw: str) -> dict[str, Any]:
-    text = raw.strip()
+    text = _THINK_RE.sub("", raw or "").strip()
     match = _FENCE_RE.match(text)
     if match:
         text = match.group(1).strip()
     try:
         data = json.loads(text)
     except ValueError as exc:
-        raise ClientError(f"Model returned non-JSON output: {raw[:200]}") from exc
+        data = _extract_json_object(text)
+        if data is None:
+            raise ClientError(f"Model returned non-JSON output: {raw[:200]}") from exc
     if not isinstance(data, dict) or data.get("kind") not in {"act", "done", "answer", "ask"}:
         raise ClientError("Model returned an invalid decision object.")
     actions = data.get("actions") if isinstance(data.get("actions"), list) else []

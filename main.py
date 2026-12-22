@@ -50,7 +50,7 @@ def _approval_box(reason: str, summary: str, abort: threading.Event) -> bool:
         timer.stop()
 
 
-def _run_cli(goal: str, *, model: str | None, live_window: str | None = None) -> int:
+def _run_cli(goal: str, *, model: str | None, base_url: str | None = None, live_window: str | None = None) -> int:
     enable_dpi_awareness()
     abort = threading.Event()
     app = pill = listener = None
@@ -88,7 +88,7 @@ def _run_cli(goal: str, *, model: str | None, live_window: str | None = None) ->
         return abort.is_set()
 
     agent = SkydiveAgent(
-        client=CodexClient(model=model),
+        client=CodexClient(model=model, base_url=base_url),
         capture=ScreenCapture(max_edge=env_int("OPENDIVE_MAX_EDGE", 1280, minimum=320)),
         confirm=approve_live if live_window is not None else _cli_confirm,
         live_window=live_window,
@@ -138,7 +138,7 @@ def _release_single_instance_mutex(handle: int | None) -> None:
         kernel32.CloseHandle(ctypes.c_void_p(handle))
 
 
-def _run_desktop(model: str | None, *, live_window: str | None = None) -> int:
+def _run_desktop(model: str | None, *, base_url: str | None = None, live_window: str | None = None) -> int:
     mutex = _acquire_single_instance_mutex()
     if mutex == 0:
         log.info("OpenDive is already running; exiting duplicate instance.")
@@ -190,7 +190,7 @@ def _run_desktop(model: str | None, *, live_window: str | None = None) -> int:
             self._speak_replies = env_bool("OPENDIVE_SPEAK_REPLIES", False)
             self._dark = env("OPENDIVE_THEME", "light").lower() == "dark"
             set_orb_color(env("OPENDIVE_ORB_COLOR", "purple").lower())
-            self._client = CodexClient(model=model)
+            self._client = CodexClient(model=model, base_url=base_url)
             self._orb = FloatingOrb(account_label=self._account_email, dark=self._dark)
             self._pill = StatusPill(dark=self._dark)
             self._overlay = ComputerUseOverlay(app)
@@ -301,6 +301,7 @@ def _run_desktop(model: str | None, *, live_window: str | None = None) -> int:
                 dlg.chatgpt_login_requested.connect(self._start_login)
                 dlg.chatgpt_use_requested.connect(self._use_chatgpt_provider)
                 dlg.chatgpt_logout_requested.connect(self._sign_out)
+                dlg.local_provider_saved.connect(self._save_local_provider)
                 dlg.api_key_saved.connect(self._save_api_provider)
                 dlg.dark_mode_toggled.connect(self._set_dark_mode)
                 dlg.orb_color_changed.connect(self._set_orb_color)
@@ -335,12 +336,22 @@ def _run_desktop(model: str | None, *, live_window: str | None = None) -> int:
             save_env({"OPENDIVE_SPEAK_REPLIES": "1" if on else "0"})
 
         def _use_chatgpt_provider(self) -> None:
-            updates = {"OPENDIVE_USE_API_KEY": "0"}
+            updates = {"OPENDIVE_USE_API_KEY": "0", "OPENDIVE_USE_LOCAL": "0"}
             if self._client._is_custom_compat() or "/" in self._client.model:
                 updates["OPENDIVE_MODEL"] = DEFAULT_MODEL
             save_env(updates)
             self._refresh_account()
             self._show_status(f"Switched to {self._client.provider_summary}.")
+
+        def _save_local_provider(self, base_url: str, model_id: str) -> None:
+            save_env({
+                "OPENDIVE_API_BASE_URL": base_url,
+                "OPENDIVE_MODEL": model_id,
+                "OPENDIVE_USE_LOCAL": "1",
+                "OPENDIVE_USE_API_KEY": "0",
+            })
+            self._refresh_account()
+            self._show_status(f"Connected local model: {self._client.provider_summary}.")
 
         def _save_api_provider(self, api_key: str, base_url: str, model_id: str) -> None:
             save_env({
@@ -348,6 +359,7 @@ def _run_desktop(model: str | None, *, live_window: str | None = None) -> int:
                 "OPENDIVE_API_BASE_URL": base_url,
                 "OPENDIVE_MODEL": model_id,
                 "OPENDIVE_USE_API_KEY": "1",
+                "OPENDIVE_USE_LOCAL": "0",
             })
             self._refresh_account()
             self._show_status(f"Saved API provider: {self._client.provider_summary}.")
@@ -671,7 +683,7 @@ def _run_desktop(model: str | None, *, live_window: str | None = None) -> int:
             def _do():
                 try:
                     auth.login()
-                    updates = {"OPENDIVE_USE_API_KEY": "0"}
+                    updates = {"OPENDIVE_USE_API_KEY": "0", "OPENDIVE_USE_LOCAL": "0"}
                     if self._client._is_custom_compat() or "/" in self._client.model:
                         updates["OPENDIVE_MODEL"] = DEFAULT_MODEL
                     save_env(updates)
@@ -755,6 +767,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="OpenDive — voice-first Skydive-speed Windows computer use")
     parser.add_argument("goal", nargs="*", help="Run a one-shot task in CLI mode")
     parser.add_argument("--model", default=None, help=f"Override model (default: {DEFAULT_MODEL})")
+    parser.add_argument("--base-url", default=None,
+                        help="Override OpenAI-compatible or local server base URL (e.g. http://localhost:11434/v1)")
     parser.add_argument("--live-window", metavar="TITLE",
                         help="Opt into OpenAI Realtime for one exact Windows test window title (API key required)")
     parser.add_argument("--login", action="store_true", help="Sign in with ChatGPT subscription OAuth")
@@ -772,8 +786,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Signed in as {auth.account_email() or 'ChatGPT'}.")
         return 0
     if args.goal:
-        return _run_cli(" ".join(args.goal), model=args.model, live_window=args.live_window)
-    return _run_desktop(model=args.model, live_window=args.live_window)
+        return _run_cli(" ".join(args.goal), model=args.model, base_url=args.base_url, live_window=args.live_window)
+    return _run_desktop(model=args.model, base_url=args.base_url, live_window=args.live_window)
 
 
 if __name__ == "__main__":

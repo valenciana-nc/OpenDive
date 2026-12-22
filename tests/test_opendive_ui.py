@@ -400,6 +400,33 @@ class OpenDiveUiTests(unittest.TestCase):
         finally:
             dlg.deleteLater()
 
+    def test_settings_local_model_card_validates_detects_and_emits(self) -> None:
+        dlg = SettingsDialog(email=None, model="gpt-6.1-terra")
+        local_saved = []
+        dlg.local_provider_saved.connect(lambda b, m: local_saved.append((b, m)))
+        try:
+            # Rejects non-localhost server URL
+            dlg._local_base_input.setText("https://example.com/v1")
+            dlg._local_model_combo.setCurrentText("qwen2.5vl:7b")
+            dlg._on_save_local()
+            self.assertEqual(local_saved, [])
+            self.assertIn("localhost", dlg._local_msg.text())
+
+            # Rejects empty model
+            dlg._local_base_input.setText("http://localhost:11434/v1")
+            dlg._local_model_combo.setCurrentText("")
+            dlg._on_save_local()
+            self.assertEqual(local_saved, [])
+
+            # Simulated detection populates combo box and saves cleanly without an API key
+            dlg._on_local_models_ready(["gemma3:12b", "qwen2.5vl:7b"], "")
+            self.assertEqual(dlg._local_model_combo.count(), 2)
+            dlg._local_model_combo.setCurrentText("qwen2.5vl:7b")
+            dlg._on_save_local()
+            self.assertEqual(local_saved, [("http://localhost:11434/v1", "qwen2.5vl:7b")])
+        finally:
+            dlg.deleteLater()
+
     def test_pointer_window_secondary_monitor_mixed_dpi_mapping(self) -> None:
         from unittest.mock import MagicMock
         from PyQt6.QtCore import QRect

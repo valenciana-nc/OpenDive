@@ -18,7 +18,10 @@ import numpy as np
 
 from opendive import DEFAULT_MODEL, auth, capture, safety, save_env, voice, win32_input
 from opendive.agent import SkydiveAgent, quick_launch
-from opendive.client import STEP_SCHEMA, CancelledError, ClientError, CodexClient, _parse_step, _read_sse_text
+from opendive.client import (
+    STEP_SCHEMA, CancelledError, ClientError, CodexClient, _parse_step, _read_sse_text,
+    discover_local_models, is_local_base_url,
+)
 
 
 def _fake_jwt(payload: dict) -> str:
@@ -395,10 +398,61 @@ class ClientTests(unittest.TestCase):
     def test_parse_step_strips_compact_code_fences_and_sse_error_surfaces(self) -> None:
         parsed = _parse_step('```json\n{"kind": "done", "say": "OK", "actions": []}```')
         self.assertEqual(parsed["kind"], "done")
+        # Local reasoning models may emit <think> blocks or prose around the JSON object
+        thinking = '<think>Checking screen...</think>\nSure, here is the action:\n{"kind": "answer", "say": "Hi.", "actions": []}\nDone.'
+        self.assertEqual(_parse_step(thinking)["say"], "Hi.")
         resp = MagicMock()
         resp.iter_lines.return_value = iter([f"data: {json.dumps({'type': 'error', 'error': {'message': 'quota exceeded'}})}".encode()])
         with self.assertRaisesRegex(ClientError, "quota exceeded"):
             _read_sse_text(resp, lambda: False)
+
+    def test_local_model_works_without_api_key_and_falls_back_from_response_format(self) -> None:
+        self.assertTrue(is_local_base_url("http://localhost:11434/v1"))
+        self.assertTrue(is_local_base_url("http://127.0.0.1:1234/v1"))
+        self.assertFalse(is_local_base_url("https://api.openai.com/v1"))
+
+        bad_fmt = MagicMock(status_code=400, text='{"error": "response_format json_object unsupported"}')
+        bad_fmt.__enter__.return_value = bad_fmt
+        ok = MagicMock(status_code=200)
+        ok.__enter__.return_value = ok
+        step = json.dumps({"kind": "answer", "say": "Local reply.", "actions": []})
+        ok.iter_lines.return_value = iter([json.dumps({"choices": [{"message": {"content": step}}]})])
+
+        session = MagicMock()
+        session.post.side_effect = [bad_fmt, ok]
+        local_env = {
+            "OPENDIVE_USE_LOCAL": "1",
+            "OPENDIVE_API_BASE_URL": "http://localhost:11434/v1",
+            "OPENDIVE_MODEL": "qwen2.5vl:7b",
+        }
+        with patch.dict("os.environ", local_env, clear=True):
+            client = CodexClient(session=session)
+            self.assertEqual(client.provider_summary, "qwen2.5vl:7b · Local (localhost:11434)")
+            res = client.decide("hello", b"jpg")
+        self.assertEqual(res["say"], "Local reply.")
+        # No Authorization header sent for keyless local mode
+        self.assertNotIn("Authorization", session.post.call_args_list[0].kwargs["headers"])
+        self.assertEqual(session.post.call_args_list[0].args[0], "http://localhost:11434/v1/chat/completions")
+        self.assertIn("response_format", session.post.call_args_list[0].kwargs["json"])
+        self.assertNotIn("response_format", session.post.call_args_list[1].kwargs["json"])
+        self.assertEqual(session.post.call_args_list[0].kwargs["timeout"], (5, 180))
+
+    def test_discover_local_models_uses_openai_and_ollama_fallback(self) -> None:
+        resp_models = MagicMock(status_code=200)
+        resp_models.json.return_value = {"data": [{"id": "qwen2.5vl:7b"}, {"id": "gemma3:12b"}]}
+        with patch("opendive.client.requests.get", return_value=resp_models):
+            self.assertEqual(discover_local_models("http://localhost:1234/v1"), ["gemma3:12b", "qwen2.5vl:7b"])
+
+        # Fallback to Ollama /api/tags when /v1/models fails
+        resp_empty = MagicMock(status_code=404)
+        resp_tags = MagicMock(status_code=200)
+        resp_tags.json.return_value = {"models": [{"name": "llama3.2-vision:latest"}]}
+        with patch("opendive.client.requests.get", side_effect=[resp_empty, resp_tags]) as get:
+            self.assertEqual(discover_local_models("http://localhost:11434/v1"), ["llama3.2-vision:latest"])
+            self.assertEqual(get.call_args_list[1].args[0], "http://localhost:11434/api/tags")
+
+        with self.assertRaises(ClientError):
+            discover_local_models("https://api.openai.com/v1")
 
 
 class _FakeDriver:

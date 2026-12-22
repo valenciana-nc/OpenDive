@@ -43,7 +43,7 @@ The default English model recognizes phrases such as “Open my YT”. YouTube M
 
 The Settings popup is the only window OpenDive has. It has three sections:
 
-- **Provider**: sign in with ChatGPT, or save an OpenAI-compatible API key, base URL and model.
+- **Provider**: sign in with ChatGPT, connect a **Local model** (Ollama, LM Studio, or llama.cpp with built-in model detection and no API key required), or save an OpenAI-compatible API key, base URL and model (OpenAI, OpenRouter, xAI, Gemini).
 - **Appearance**: light or dark theme, and the orb color (purple, blue, teal, green, pink or orange).
 - **Voice**: start hands-free listening at launch, and speak replies aloud.
 
