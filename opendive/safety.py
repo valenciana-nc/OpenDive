@@ -10,7 +10,23 @@ COMMIT_WORDS = re.compile(
     r"\b(send|submit|purchase|buy|pay|delete|remove|erase|uninstall|publish|transfer|shutdown|install|format)\b",
     re.I,
 )
-TERMINALS = re.compile(r"\b(powershell|terminal|cmd\.exe|command prompt|bash|wsl)\b", re.I)
+TERMINALS = re.compile(r"\b(powershell|pwsh|terminal|cmd|cmd\.exe|command prompt|bash|wsl)\b", re.I)
+TERMINAL_PROCESSES = frozenset({
+    "windowsterminal.exe", "openconsole.exe", "conhost.exe", "cmd.exe", "powershell.exe", "powershell_ise.exe", "pwsh.exe",
+    "wsl.exe", "wslhost.exe", "ubuntu.exe", "debian.exe", "bash.exe", "mintty.exe", "alacritty.exe", "wezterm-gui.exe",
+    "hyper.exe", "tabby.exe", "warp.exe", "putty.exe", "kitty.exe", "conemu.exe", "conemu64.exe", "mobaxterm.exe",
+    "securecrt.exe", "termius.exe", "python.exe", "node.exe",
+})
+# These have a terminal inside the same window, so Enter may run a command.
+EDITOR_PROCESSES = frozenset({
+    "code.exe", "code - insiders.exe", "vscodium.exe", "cursor.exe", "windsurf.exe", "zed.exe", "devenv.exe",
+    "idea64.exe", "pycharm64.exe", "webstorm64.exe", "clion64.exe", "goland64.exe", "rider64.exe", "phpstorm64.exe",
+    "rubymine64.exe", "studio64.exe", "fleet.exe",
+})
+SEARCH_PROCESSES = frozenset({"searchhost.exe", "searchapp.exe", "startmenuexperiencehost.exe", "powertoys.powerlauncher.exe"})
+_WIN_KEYS = frozenset({"win", "meta", "super", "cmd", "rwin"})
+_ENTER_KEYS = frozenset({"enter", "return"})
+_UNREADABLE = "\x00"  # Something other than plain typing changed the launcher text.
 BENIGN_SEARCH = frozenset({"search", "search youtube", "search google", "submit search", "search button", "find"})
 # Names without .exe/.com. Anything that can run code, change the system or fetch files by itself.
 DANGEROUS_APPS = frozenset({
@@ -76,8 +92,65 @@ def check_launch(command: str) -> str:
     return ""
 
 
-def check_action(action: dict, window_title: str = "") -> str:
-    """Return a user-facing confirmation reason if risky, or '' if safe to run immediately."""
+def _keys(action: dict) -> set[str]:
+    return {str(k).strip().casefold() for k in (action.get("keys") or ())}
+
+
+def _submits(action: dict) -> bool:
+    """True when the action presses Enter, by key, by its Ctrl equivalents or inside typed text."""
+    if action.get("kind") == "type":
+        text = str(action.get("text") or "")
+        return "\n" in text or "\r" in text
+    keys = _keys(action)
+    return action.get("kind") == "key" and bool(keys & _ENTER_KEYS or keys in ({"ctrl", "m"}, {"ctrl", "j"}))
+
+
+def command_place(title: str, process: str = "", window_class: str = "") -> str:
+    """Name the place where Enter runs commands, judged by program first and title second."""
+    if process in TERMINAL_PROCESSES or window_class in {"ConsoleWindowClass", "CASCADIA_HOSTING_WINDOW_CLASS"}:
+        return "a terminal window"
+    if process in EDITOR_PROCESSES:
+        return "an editor that has a terminal"
+    if process == "explorer.exe" and window_class == "#32770":
+        return "a Windows dialog or the Run box"
+    # Without a known program (or in remote and unusual terminals) the title is the only hint.
+    return "a terminal window" if TERMINALS.search(title) else ""
+
+
+def follow_launcher(action: dict, typed: str | None) -> str | None:
+    """Track text typed into the Run box or Windows search. None means no launcher is open."""
+    kind, keys = action.get("kind"), _keys(action)
+    if kind == "key":
+        win = keys & _WIN_KEYS
+        if (win and keys - win <= {"r", "s", "q"}) or keys in ({"ctrl", "esc"}, {"ctrl", "escape"}):
+            return ""
+        if typed is None or _submits(action) or keys & {"esc", "escape"}:
+            return None
+        return _UNREADABLE
+    if typed is None or kind in {"wait", "scroll"}:
+        return typed
+    if kind == "type" and not _submits(action):
+        text = str(action.get("text") or "")
+        return text if action.get("clear_first") else typed + text
+    return None
+
+
+def _check_launcher(typed: str) -> str:
+    text = typed.strip()
+    if _UNREADABLE in text:
+        return "Runs a command from the Run box or Windows search."
+    if TERMINALS.search(text) or re.search(r"\bregistry\b", text, re.I):
+        return f"Launches a shell or system command ({text[:200]})."
+    return check_launch(text)
+
+
+def check_action(
+    action: dict, window_title: str = "", process: str = "", window_class: str = "", *, typed: str | None = None,
+) -> str:
+    """Return a user-facing confirmation reason if risky, or '' if safe to run immediately.
+
+    typed is what follow_launcher() has seen typed into the Run box or Windows search.
+    """
     kind = action.get("kind", "")
     label = str(action.get("label") or "")
     if action.get("confirm"):
@@ -86,14 +159,22 @@ def check_action(action: dict, window_title: str = "") -> str:
         commits = {m.group().casefold() for m in COMMIT_WORDS.finditer(label)}
         if commits and not (commits == {"submit"} and label.strip().casefold() in BENIGN_SEARCH):
             return f"May send, publish, spend, install, or delete ({label or kind})."
-    elif TERMINALS.search(window_title):
-        typed = str(action.get("text") or "")
-        if "\n" in typed or "\r" in typed:
-            return "Commits input inside a terminal window."
+    if _submits(action):
+        if typed is not None:
+            text = str(action.get("text") or "") if kind == "type" else ""
+            reason = _check_launcher(text if action.get("clear_first") else typed + text)
+            if reason:
+                return reason
+        else:
+            place = command_place(window_title, process, window_class)
+            if not place and process in SEARCH_PROCESSES:
+                place = "Windows search"
+            if place:
+                return f"Commits input inside {place}."
     if kind == "key":
-        keys = {str(k).casefold() for k in (action.get("keys") or ())}
-        if keys & {"enter", "return", "delete", "del"} and TERMINALS.search(window_title):
-            return "Commits input inside a terminal window."
+        keys = _keys(action)
+        if keys & _WIN_KEYS and "x" in keys:
+            return "Opens the Windows system menu."
         if keys & {"delete", "del"}:
             return "Presses Delete on the current selection."
     if kind == "open":
@@ -101,9 +182,12 @@ def check_action(action: dict, window_title: str = "") -> str:
     return ""
 
 
-def check_batch(actions: list[dict], window_title: str = "") -> str:
+def check_batch(
+    actions: list[dict], window_title: str = "", process: str = "", window_class: str = "", *, typed: str | None = None,
+) -> str:
     for action in actions:
-        reason = check_action(action, window_title)
+        reason = check_action(action, window_title, process, window_class, typed=typed)
         if reason:
             return reason
+        typed = follow_launcher(action, typed)
     return ""

@@ -1,9 +1,28 @@
 """One regression test (or more) per bug from the December 2026 audit."""
 from __future__ import annotations
 
+import os
+import sys
+from unittest.mock import MagicMock
+
 import pytest
 
-from opendive import safety
+from opendive import safety, win32_input
+from opendive.agent import SkydiveAgent
+from tests.test_opendive import _FakeCapture, _FakeDriver
+
+DONE = {"kind": "done", "say": "ok", "actions": []}
+
+
+def act(*actions, say=""):
+    return {"kind": "act", "say": say, "actions": list(actions)}
+
+
+def make_agent(*decisions, driver=None, confirm=None, **options):
+    """An agent with scripted model replies and a recording driver."""
+    client = MagicMock()
+    client.decide.side_effect = list(decisions)
+    return SkydiveAgent(client=client, capture=_FakeCapture(), driver=driver or _FakeDriver(), confirm=confirm, **options)
 
 
 @pytest.mark.parametrize("command", [
@@ -21,3 +40,44 @@ def test_01_programs_that_can_run_code_need_approval(command):
 ])
 def test_01_ordinary_apps_and_pages_still_open_directly(command):
     assert safety.check_action({"kind": "open", "text": command}) == ""
+
+
+ENTER = {"kind": "key", "keys": ["enter"]}
+RUN_BOX = {"kind": "key", "keys": ["win", "r"]}
+
+
+@pytest.mark.parametrize("title,process", [
+    ("Ubuntu", "windowsterminal.exe"), ("MINGW64:/c/Users/me", "mintty.exe"), ("npm run dev", "conhost.exe"),
+    ("me@pc: ~", "windowsterminal.exe"), ("main.py - Visual Studio Code", "code.exe"), ("pwsh", ""),
+])
+def test_02_enter_needs_approval_in_every_terminal(title, process):
+    assert safety.check_action({"kind": "type", "text": "dir\n"}, title, process)
+    assert safety.check_action(ENTER, title, process)
+    assert not safety.check_action({"kind": "type", "text": "dir"}, title, process)
+
+
+def test_02_run_box_and_search_are_judged_by_what_was_typed():
+    def batch(text, opener=RUN_BOX):
+        return safety.check_batch([opener, {"kind": "type", "text": text}, ENTER], "Notepad", "notepad.exe")
+
+    assert batch("powershell -c Get-Date") and batch("cmd") and batch("command prompt", {"kind": "key", "keys": ["win"]})
+    assert safety.check_batch([RUN_BOX, {"kind": "type", "text": "pwsh\n"}])
+    assert not batch("notepad") and not batch("Spotify", {"kind": "key", "keys": ["win"]})
+    # Editing keys make the text unknown, so it cannot be used to hide a command.
+    assert safety.check_batch([RUN_BOX, {"kind": "type", "text": "cmdx"}, {"kind": "key", "keys": ["backspace"]}, ENTER])
+    # Enter in a Run box that was already open, with unknown text.
+    assert safety.check_action(ENTER, "Run", "explorer.exe", "#32770")
+
+
+def test_02_run_box_text_is_followed_across_model_turns():
+    asked = []
+    agent = make_agent(act(RUN_BOX), act({"kind": "type", "text": "powershell"}), act(ENTER), DONE,
+                       confirm=lambda reason, summary: asked.append(reason))
+    assert agent.run("open something").status == "ask"
+    assert len(asked) == 1 and "powershell" in asked[0]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="needs Windows")
+def test_02_process_name_reads_the_real_program():
+    assert win32_input.process_name(os.getpid()).startswith("python")
+    assert win32_input.process_name(0) == ""

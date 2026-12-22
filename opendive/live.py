@@ -10,6 +10,7 @@ from .agent import RunReport
 from .client import CancelledError
 from .live_window import MAX_SAMPLE_AGE, ScopeError, Window, WindowFeed, check_input
 from .realtime import FALLBACK, RealtimeSession, Unavailable
+from .win32_input import process_name
 
 MAX_DECISION_AGE = 4.0
 UNCHANGED_TIMEOUT = 4.0
@@ -142,7 +143,7 @@ class LiveRun:
             if decision["kind"] != "act":
                 return self.report(decision["kind"], decision["say"] or "Finished.")
             action = decision["actions"][0]
-            reason = safety.check_batch([action], self.target.title)
+            reason = safety.check_batch([action], self.target.title, process_name(self.target.pid))
             if reason:
                 allowed = self.agent.confirm and feed.confirm(self.agent.confirm, reason, action["label"])
                 if not allowed:

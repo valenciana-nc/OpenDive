@@ -232,6 +232,41 @@ def _window_pid(hwnd: int) -> int:
     return int(pid.value)
 
 
+def process_name(pid: int) -> str:
+    """Executable name of a process, lower case (e.g. "windowsterminal.exe"), or "" when Windows will not say."""
+    if sys.platform != "win32" or not pid:
+        return ""
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
+                                               ctypes.POINTER(wintypes.DWORD)]
+    k32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    handle = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return ""
+    try:
+        buf, size = ctypes.create_unicode_buffer(1024), wintypes.DWORD(1024)
+        if not k32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+            return ""
+        return Path(buf.value).name.casefold()
+    finally:
+        k32.CloseHandle(handle)
+
+
+def window_identity(hwnd: int) -> tuple[str, str]:
+    """Return (program, window class). Unlike the title, the window's contents cannot change these."""
+    if sys.platform != "win32" or not hwnd:
+        return "", ""
+    buf = ctypes.create_unicode_buffer(256)
+    get_class = ctypes.windll.user32.GetClassNameW
+    get_class.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    get_class.restype = ctypes.c_int
+    get_class(hwnd, buf, len(buf))
+    return process_name(_window_pid(hwnd)), buf.value
+
+
 def _is_cloaked(hwnd: int) -> bool:
     try:
         cloaked = wintypes.DWORD(0)

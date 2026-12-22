@@ -539,6 +539,7 @@ class _FakeDriver:
         self.calls: list[tuple] = []
         self.moved = False
         self.title = "Notepad"
+        self.identity = ("notepad.exe", "Notepad")
         self.hwnd = 42
 
     def foreground_title(self) -> str:
@@ -546,6 +547,9 @@ class _FakeDriver:
 
     def foreground_hwnd(self) -> int:
         return self.hwnd
+
+    def window_identity(self, _hwnd: int) -> tuple[str, str]:
+        return self.identity
 
     def focus_hwnd(self, hwnd: int) -> bool:
         self.calls.append(("focus", hwnd))

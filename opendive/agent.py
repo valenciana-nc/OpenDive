@@ -130,6 +130,7 @@ class SkydiveAgent:
         started, steps, total_actions = time.monotonic(), 0, 0
         deadline = started + self.timeout_s
         note, last_sig, last_probe, stalled, active_cu = "", None, None, 0, False
+        launcher: str | None = None  # text typed into the Run box or Windows search so far
 
         def check_cancel(expected_cursor: tuple[int, int] | None = None) -> None:
             if abort():
@@ -203,7 +204,8 @@ class SkydiveAgent:
                     continue
                 stalled = 0
 
-                reason = safety.check_batch(actions, title)
+                # Judge the window that is in front now; it may have changed while the model was thinking.
+                reason = safety.check_batch(actions, *self._window(self.driver.foreground_hwnd()), typed=launcher)
                 if reason:
                     summary = "; ".join(a.get("label") or a.get("kind", "") for a in actions)
                     if self.confirm is None or not self.confirm(reason, summary):
@@ -223,8 +225,7 @@ class SkydiveAgent:
                     if idx > 0:
                         live_hwnd = self.driver.foreground_hwnd()
                         if live_hwnd and live_hwnd != before_hwnd:
-                            live_title = self.driver.foreground_title()
-                            mid_reason = safety.check_action(action, live_title)
+                            mid_reason = safety.check_action(action, *self._window(live_hwnd), typed=launcher)
                             if mid_reason:
                                 summary = action.get("label") or action.get("kind", "")
                                 if self.confirm is None or not self.confirm(mid_reason, summary):
@@ -232,6 +233,7 @@ class SkydiveAgent:
                                 check_cancel()
                             current_hwnd = live_hwnd
                     new_cursor, did_open, did_exec = self._exec_one(action, frame, current_hwnd, emit, abort)
+                    launcher = safety.follow_launcher(action, launcher)
                     if new_cursor is not None:
                         expected_cursor = new_cursor
                     if did_open:
@@ -268,6 +270,11 @@ class SkydiveAgent:
             if active_cu:
                 emit("computer_use", False)
             emit("cursor_clear", None)
+
+    def _window(self, hwnd: int) -> tuple[str, str, str]:
+        """(title, program, window class) for the safety policy."""
+        identity = self.driver.window_identity(hwnd) if hasattr(self.driver, "window_identity") else ("", "")
+        return (self.driver.foreground_title(), *identity)
 
     def _exec_one(
         self, action: dict[str, Any], frame: Frame, target_hwnd: int, emit: EventFn, abort: Callable[[], bool],
