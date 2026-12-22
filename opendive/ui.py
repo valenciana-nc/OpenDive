@@ -34,7 +34,7 @@ class FloatingOrb(QWidget):
     """Floating liquid orb with a small pill tucked under it.
 
     Click the orb to type, hold it to talk, drag to move, right-click for the menu.
-    Click the pill to start or stop hands-free listening, or to stop a running task.
+    Click the pill to start or stop hands-free listening, or to stop a running task or a spoken reply.
     """
 
     chat_submitted = pyqtSignal(str)
@@ -182,7 +182,7 @@ class FloatingOrb(QWidget):
 
     def _pill_action(self) -> str:
         """What clicking the pill does, shown as a small round bead."""
-        if self.state == self.THINKING:
+        if self.state in (self.THINKING, self.SPEAKING):
             return "stop"
         if self.muted:
             return "unmute"
@@ -508,7 +508,7 @@ class FloatingOrb(QWidget):
                 self.voice_hold_finished.emit()
             elif not self._dragging:
                 if self._press_zone == "bubble":
-                    if self.state == self.THINKING:
+                    if self._pill_action() == "stop":
                         self.stop_requested.emit()
                     else:
                         self.toggle_listening()
