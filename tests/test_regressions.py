@@ -1151,3 +1151,17 @@ def test_52_an_update_removes_old_program_files_but_no_user_data():
     section = script.split("[InstallDelete]")[1].split("[Files]")[0]
     names = [line.split('Name: "')[1].rstrip('"') for line in section.splitlines() if line.startswith("Type:")]
     assert names == ["{app}\\opendive", "{app}\\runtime"]
+
+
+@pytest.mark.parametrize("muted", [False, True])
+def test_53_clicking_the_pill_stops_a_spoken_reply(desktop, muted):
+    from PyQt6.QtTest import QTest
+
+    c = desktop.c
+    c._orb.set_muted(muted)
+    c._speaker.stop.reset_mock()
+    c._orb.set_state("speaking")
+    assert c._orb._pill_spec()["bead"] == "stop"
+    QTest.mouseClick(c._orb, Qt.MouseButton.LeftButton, pos=c._orb._pill_rect().center().toPoint())
+    assert c._speaker.stop.called and c._orb.state == "idle"
+    assert c._orb.muted == muted and not c._orb.hands_free
