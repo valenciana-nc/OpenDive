@@ -91,8 +91,8 @@ class _Socket:
 
 class RealtimeSession:
     def __init__(self, client: CodexClient, check: Callable[[], None], *, safety_level: str = safety.DEFAULT_LEVEL):
-        if not client._use_api_key or client._is_custom_compat():
-            raise Unavailable("Live needs the OpenAI API key provider. ChatGPT and custom endpoints use screenshots.")
+        if not client._use_api_key or client.active_provider != "api" or client._is_custom_compat():
+            raise Unavailable("Live needs the OpenAI API key provider. Other providers use screenshots.")
         self.model = client._explicit_model or DEFAULT_LIVE_MODEL
         if self.model not in LIVE_MODELS:
             raise Unavailable("Unsupported live model. Choose " + " or ".join(sorted(LIVE_MODELS)) + ".")

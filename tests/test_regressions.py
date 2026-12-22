@@ -22,6 +22,7 @@ import opendive
 from opendive import auth, hotkeys, lava, safety, voice, win32_input
 from opendive.agent import RunReport, SkydiveAgent
 from opendive.live import LiveRun
+from opendive.realtime import RealtimeSession, Unavailable
 from opendive.client import (
     CancelledError, ClientError, CodexClient, UnreadableReply, _parse_step, claude_command,
 )
@@ -1088,3 +1089,15 @@ def test_46_a_deleted_shortcut_stays_deleted(tmp_path, monkeypatch):
     desktop.unlink()
     assert win32_input.setup_windows_app(app, app / "x.ico") == [start_menu]  # kept up to date
     assert not desktop.exists()
+
+
+@pytest.mark.parametrize("provider", ["claude_cli", "claude", "gemini", "grok", "local", "chatgpt"])
+def test_47_live_mode_never_uses_openai_for_another_provider(provider, clean_env):
+    clean_env("OPENAI_API_KEY", "sk-openai")
+    clean_env("OPENDIVE_USE_API_KEY", "1")
+    RealtimeSession(CodexClient(), lambda: None)  # fine with the OpenAI provider
+    clean_env("OPENDIVE_PROVIDER", provider)
+    if provider == "local":
+        clean_env("OPENDIVE_API_BASE_URL", "http://localhost:1234/v1")
+    with pytest.raises(Unavailable, match="needs the OpenAI API key provider"):
+        RealtimeSession(CodexClient(), lambda: None)
