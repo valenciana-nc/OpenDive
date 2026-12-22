@@ -169,6 +169,8 @@ def _configure_win32() -> None:
     u32.SetForegroundWindow.restype = wintypes.BOOL
     u32.VkKeyScanW.argtypes = [wintypes.WCHAR]
     u32.VkKeyScanW.restype = wintypes.SHORT
+    u32.WindowFromPoint.argtypes = [wintypes.POINT]
+    u32.WindowFromPoint.restype = wintypes.HWND
     try:
         dwm = ctypes.windll.dwmapi
         dwm.DwmGetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD]
@@ -185,14 +187,66 @@ def _configure_win32() -> None:
     _win32_configured = True
 
 
+class InputBlocked(PermissionError):
+    """Windows did not pass our input on. The message is safe to pass back to the model."""
+
+
+def _integrity_level(pid: int) -> int | None:
+    """How privileged a program is: 0x2000 for a normal one, 0x3000 when run as administrator. None if unknown."""
+    kernel32, advapi32 = ctypes.WinDLL("kernel32"), ctypes.WinDLL("advapi32")
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    advapi32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+    advapi32.GetTokenInformation.argtypes = [
+        wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+    advapi32.GetSidSubAuthorityCount.argtypes = [wintypes.LPVOID]
+    advapi32.GetSidSubAuthorityCount.restype = ctypes.POINTER(ctypes.c_ubyte)
+    advapi32.GetSidSubAuthority.argtypes = [wintypes.LPVOID, wintypes.DWORD]
+    advapi32.GetSidSubAuthority.restype = ctypes.POINTER(wintypes.DWORD)
+    process = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not process:
+        return None
+    token = wintypes.HANDLE()
+    try:
+        if not advapi32.OpenProcessToken(process, 0x0008, ctypes.byref(token)):  # TOKEN_QUERY
+            return None
+        info, size = ctypes.create_string_buffer(256), wintypes.DWORD()
+        if not advapi32.GetTokenInformation(token, 25, info, len(info), ctypes.byref(size)):  # TokenIntegrityLevel
+            return None
+        sid = ctypes.cast(info, ctypes.POINTER(ctypes.c_void_p))[0]
+        return int(advapi32.GetSidSubAuthority(sid, advapi32.GetSidSubAuthorityCount(sid)[0] - 1)[0])
+    finally:
+        if token:
+            kernel32.CloseHandle(token)
+        kernel32.CloseHandle(process)
+
+
+def _check_reach(event: _INPUT) -> None:
+    """Windows silently drops input meant for a program with higher rights than ours. Say so instead."""
+    if event.type == _INPUT_KEYBOARD:
+        hwnd = foreground_hwnd()
+    elif event.union.mi.dwFlags & (_MOUSEEVENTF_LEFTDOWN | _MOUSEEVENTF_RIGHTDOWN | _MOUSEEVENTF_WHEEL):
+        hwnd = ctypes.windll.user32.WindowFromPoint(wintypes.POINT(*cursor_pos()))
+    else:
+        return  # moving the pointer always works, and letting go of a button must never be skipped
+    pid = _window_pid(hwnd) if hwnd else 0
+    theirs, ours = (_integrity_level(pid) if pid else None), _integrity_level(os.getpid())
+    if theirs is not None and ours is not None and theirs > ours:
+        name = process_name(pid) or "this program"
+        raise InputBlocked(f"Windows blocks input to {name} because it runs as administrator. The user has to do this part.")
+
+
 def _send(*events: _INPUT) -> int:
     if sys.platform != "win32" or not events:
         return 0
     _configure_win32()
+    _check_reach(events[0])
     arr = (_INPUT * len(events))(*events)
     sent = int(ctypes.windll.user32.SendInput(len(events), ctypes.byref(arr), ctypes.sizeof(_INPUT)))
     if sent < len(events):
-        log.warning("SendInput delivered %d/%d events (target window may be elevated/UIPI-protected).", sent, len(events))
+        log.warning("SendInput delivered %d/%d events.", sent, len(events))
+        raise InputBlocked("Windows did not accept the input. The screen may be locked or showing an administrator prompt.")
     return sent
 
 

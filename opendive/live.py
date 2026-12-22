@@ -10,7 +10,7 @@ from .agent import RunReport
 from .client import CancelledError
 from .live_window import MAX_SAMPLE_AGE, ScopeError, Window, WindowFeed, check_input
 from .realtime import FALLBACK, RealtimeSession, Unavailable
-from .win32_input import process_name
+from .win32_input import InputBlocked, process_name
 
 MAX_DECISION_AGE = 4.0
 UNCHANGED_TIMEOUT = 4.0
@@ -110,7 +110,7 @@ class LiveRun:
                 return self.loop(feed, session)
         except CancelledError as exc:
             return self.report("cancelled", str(exc))
-        except (TimeoutError, ScopeError) as exc:
+        except (TimeoutError, ScopeError, InputBlocked) as exc:
             return self.report("stopped", str(exc))
         except Unavailable as exc:
             return self.report("failed", f"{exc} {FALLBACK}")

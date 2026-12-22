@@ -1,6 +1,7 @@
 """One regression test (or more) per bug from the December 2026 audit."""
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import socket
@@ -802,3 +803,52 @@ def test_34_live_mode_also_pauses_its_clock_for_questions():
     time.sleep(0.25)
     with pytest.raises(TimeoutError):
         run.check()
+
+
+@pytest.fixture
+def send_input(monkeypatch):
+    """Replaces the Windows call that delivers input. Returns the number of events of each call."""
+    win32_input._configure_win32()
+    calls = []
+    monkeypatch.setattr(ctypes.windll.user32, "SendInput", lambda n, *_a: calls.append(n) or n)
+    return calls
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="needs Windows")
+def test_35_input_to_an_administrator_window_is_reported(send_input, monkeypatch):
+    levels = {os.getpid(): 0x2000, 4321: 0x3000}
+    monkeypatch.setattr(win32_input, "_integrity_level", levels.get)
+    monkeypatch.setattr(win32_input, "_window_pid", lambda _hwnd: 4321)
+    monkeypatch.setattr(win32_input, "foreground_hwnd", lambda: 99)
+    monkeypatch.setattr(win32_input, "process_name", lambda _pid: "taskmgr.exe")
+    for act_on_it in (lambda: win32_input.press_keys(["f24"]), lambda: win32_input.type_text("hello")):
+        with pytest.raises(win32_input.InputBlocked, match="taskmgr.exe because it runs as administrator"):
+            act_on_it()
+    assert send_input == []
+    levels[4321] = 0x2000
+    win32_input.press_keys(["f24"])
+    assert send_input == [2]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="needs Windows")
+def test_35_refused_input_is_reported(monkeypatch):
+    win32_input._configure_win32()
+    monkeypatch.setattr(ctypes.windll.user32, "SendInput", lambda *_a: 0)  # what happens on the lock screen
+    monkeypatch.setattr(win32_input, "_check_reach", lambda _event: None)
+    with pytest.raises(win32_input.InputBlocked, match="did not accept"):
+        win32_input.press_keys(["f24"])
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="needs Windows")
+def test_35_our_own_rights_can_be_read():
+    assert win32_input._integrity_level(os.getpid()) >= 0x1000
+    assert win32_input._integrity_level(0) is None
+
+
+def test_35_the_model_hears_that_input_was_blocked():
+    driver = _FakeDriver()
+    driver.click = MagicMock(side_effect=win32_input.InputBlocked("Windows blocks input to taskmgr.exe."))
+    agent = make_agent(act({"kind": "click", "x": 5, "y": 5}), DONE, driver=driver)
+    report = agent.run("end the task")
+    note = agent.client.decide.call_args.kwargs["note"]
+    assert "Windows blocks input to taskmgr.exe." in note and "Executed" not in note and report.actions == 0
