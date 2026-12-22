@@ -246,3 +246,30 @@ def test_08_a_failed_step_goes_back_to_the_model(error):
 def test_08_unknown_app_names_explain_what_to_do():
     with pytest.raises(win32_input.LaunchError, match="win key"):
         win32_input.launch("no-such-app-opendive")
+
+
+LONG_ANSWER = "Canberra is the capital of Australia. " * 30
+
+
+def test_09_long_answers_open_in_full(desktop, monkeypatch):
+    c = desktop.c
+    c._on_reply(LONG_ANSWER, True)
+    assert c._card.isVisible() and c._card.text() == LONG_ANSWER.strip()
+    assert c._card._timer.interval() >= 60_000  # about 180 words need more than the old 9 seconds
+    monkeypatch.setattr(c, "_run_worker", lambda goal: None)
+    c._start_goal("next question")
+    assert not c._card.isVisible()
+    c._busy = False
+
+
+def test_09_short_answers_stay_in_the_pill(desktop):
+    desktop.c._on_reply("Opened Notepad.", True)
+    assert not desktop.c._card.isVisible() and desktop.c._orb._status_text == "Opened Notepad."
+
+
+def test_09_escape_closes_the_answer(desktop):
+    from pynput import keyboard
+
+    desktop.c._on_reply(LONG_ANSWER, True)
+    desktop.keys["press"](keyboard.Key.esc)
+    assert not desktop.c._card.isVisible()

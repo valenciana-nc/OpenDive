@@ -8,11 +8,11 @@ from PyQt6.QtGui import (
     QBrush, QColor, QConicalGradient, QFont, QFontMetrics, QFontMetricsF, QLinearGradient, QPainter, QPainterPath, QPen,
     QPolygonF, QRadialGradient,
 )
-from PyQt6.QtWidgets import QApplication, QLineEdit, QMenu, QWidget
+from PyQt6.QtWidgets import QApplication, QFrame, QLineEdit, QMenu, QTextEdit, QWidget
 
 from .lava import animation_enabled, paint_orb, tint
 from .settings import SettingsDialog as SettingsDialog
-from .style import IconButton, icon, theme_qss
+from .style import TOKENS, IconButton, icon, theme_qss
 from .win32_input import _is_windows_gui, exclude_from_capture, focus_hwnd
 
 BANNER_TEXT = "OpenDive is using your computer  ·  Move mouse or Esc to stop"
@@ -211,6 +211,11 @@ class FloatingOrb(QWidget):
         fixed = (3. if lead == "check" else 10.) + (3. if bead else 10.) + lead_w
         fixed += (6. if lead_w else 0.) + (6. + 2 * self.BEAD_R if bead else 0.) + (16. if spec.get("dots") else 0.)
         return fixed, QFontMetricsF(self._pill_font()).horizontalAdvance(spec["text"])
+
+    def fits_pill(self, text: str) -> bool:
+        """Whether the pill can show all of the text. Longer answers need a ReplyCard."""
+        fixed, text_w = self._pill_layout({"lead": "check", "text": " ".join((text or "").split())}, True)
+        return fixed + text_w <= self.PILL_MAX_W
 
     def _pill_target(self, spec: dict | None = None, *, reserve_bead: bool = False) -> float:
         spec = spec or self._pill_spec(self._hover)
@@ -792,6 +797,22 @@ class _OverlayWindow(QWidget):
         exclude_from_capture(self)
 
 
+def _place_near(widget: QWidget, anchor: QWidget) -> None:
+    """Put a window above the anchor, or below it when there is no room, and keep it on the screen."""
+    g = anchor.frameGeometry()
+    screen = anchor.screen() or QApplication.primaryScreen()
+    top_limit = screen.availableGeometry().top() + 8 if screen is not None else 8
+    y = g.top() - widget.height() - 8
+    if y < top_limit:
+        y = g.bottom() + 8
+    x = g.center().x() - widget.width() // 2
+    if screen is not None:
+        bounds = screen.availableGeometry()
+        x = max(bounds.left(), min(x, bounds.right() - widget.width() + 1))
+        y = max(bounds.top(), min(y, bounds.bottom() - widget.height() + 1))
+    widget.move(x, y)
+
+
 class StatusPill(_OverlayWindow):
     """Floating preview chip anchored near the orb (below when at top, above otherwise)."""
 
@@ -806,17 +827,7 @@ class StatusPill(_OverlayWindow):
         self.update()
 
     def reanchor(self, anchor: QWidget) -> None:
-        g = anchor.frameGeometry()
-        screen = anchor.screen() or QApplication.primaryScreen()
-        top_limit = screen.availableGeometry().top() + 8 if screen is not None else 8
-        y = g.top() - self.height() - 8
-        if y < top_limit:
-            y = g.bottom() + 8
-        x = g.center().x() - self.width() // 2
-        if screen is not None:
-            bounds = screen.availableGeometry()
-            x = max(bounds.left(), min(x, bounds.right() - self.width() + 1))
-        self.move(x, y)
+        _place_near(self, anchor)
 
     def set_text(self, text: str, anchor: QWidget | None = None) -> None:
         self._text = " ".join((text or "").split())[:220]
@@ -844,6 +855,91 @@ class StatusPill(_OverlayWindow):
         p.setFont(self._font)
         p.setPen(QColor("#f4f4f6") if self.dark else QColor("#141417"))
         p.drawText(rect.adjusted(10, 4, -10, -4), int(Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap), self._text)
+
+
+class ReplyCard(QWidget):
+    """An answer too long for the pill: complete, selectable, and open long enough to read.
+
+    It closes by itself after a generous reading time, but never while the pointer is on it.
+    """
+
+    WIDTH, MAX_TEXT_H, PAD, CLOSE = 380, 340, 16, 26
+
+    def __init__(self, *, dark: bool = False) -> None:
+        super().__init__()
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.NoDropShadowWindowHint
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setWindowTitle("OpenDive reply")
+        self.dark = bool(dark)
+        self._view = QTextEdit(self, readOnly=True)
+        self._view.setFrameShape(QFrame.Shape.NoFrame)
+        self._view.setAccessibleName("OpenDive reply")
+        self._view.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._view.document().setDocumentMargin(0)
+        self._close = IconButton("Close", self.CLOSE)
+        self._close.setParent(self)
+        self._close.setIconSize(QSize(14, 14))
+        self._close.clicked.connect(self.hide)
+        self._timer = QTimer(self, singleShot=True, timeout=self.hide)
+        self.set_dark_mode(dark)
+
+    def text(self) -> str:
+        return self._view.toPlainText()
+
+    def set_dark_mode(self, dark: bool) -> None:
+        self.dark = bool(dark)
+        t = TOKENS[self.dark]
+        self.setStyleSheet(theme_qss(self.dark) + f"QTextEdit {{ background: transparent; border: none; color: {t['ink']}; "
+                           f"selection-background-color: {t['accent']}; selection-color: white; }}")
+        self._close.set_action("Close", "close", t["muted"])
+        self.update()
+
+    def show_reply(self, text: str, anchor: QWidget) -> None:
+        text = (text or "").strip()
+        self._view.setPlainText(text)
+        width = self.WIDTH - 2 * self.PAD - self.CLOSE
+        doc = self._view.document()
+        doc.setTextWidth(width)
+        height = min(self.MAX_TEXT_H, math.ceil(doc.size().height()) + 2)
+        self._view.setGeometry(self.PAD, self.PAD, width, height)
+        self.setFixedSize(self.WIDTH, height + 2 * self.PAD)
+        self._close.move(self.WIDTH - self.CLOSE - 8, 8)
+        self._timer.setInterval(min(180_000, max(15_000, 5_000 + 80 * len(text))))
+        _place_near(self, anchor)
+        self.show()
+        self.raise_()
+        self._timer.start()
+
+    def reanchor(self, anchor: QWidget) -> None:
+        _place_near(self, anchor)
+
+    def enterEvent(self, event) -> None:  # type: ignore[override]
+        self._timer.stop()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # type: ignore[override]
+        self._timer.start()
+        super().leaveEvent(event)
+
+    def showEvent(self, event) -> None:  # type: ignore[override]
+        super().showEvent(event)
+        exclude_from_capture(self)
+
+    def hideEvent(self, event) -> None:  # type: ignore[override]
+        self._timer.stop()
+        super().hideEvent(event)
+
+    def paintEvent(self, _event) -> None:  # type: ignore[override]
+        t = TOKENS[self.dark]
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setBrush(QColor(t["raised"]))
+        p.setPen(QPen(QColor(t["line"]), 1.0))
+        p.drawRoundedRect(QRectF(self.rect()).adjusted(.5, .5, -.5, -.5), 14, 14)
 
 
 class _AuraWindow(_OverlayWindow):

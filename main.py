@@ -149,7 +149,7 @@ def _run_desktop(model: str | None, *, base_url: str | None = None, live_window:
     from PyQt6.QtGui import QIcon
     from PyQt6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
     from opendive.lava import set_orb_color
-    from opendive.ui import ComputerUseOverlay, FloatingOrb, GhostCursor, SettingsDialog, StatusPill
+    from opendive.ui import ComputerUseOverlay, FloatingOrb, GhostCursor, ReplyCard, SettingsDialog, StatusPill
 
     app = QApplication.instance() or QApplication(sys.argv)
     app.setApplicationName("OpenDive")
@@ -192,6 +192,7 @@ def _run_desktop(model: str | None, *, base_url: str | None = None, live_window:
             self._client = CodexClient(model=model, base_url=base_url)
             self._orb = FloatingOrb(account_label=self._account_email, dark=self._dark)
             self._pill = StatusPill(dark=self._dark)
+            self._card = ReplyCard(dark=self._dark)
             self._overlay = ComputerUseOverlay(app)
             self._cursor = GhostCursor(app)
             self._hide_timer = QTimer(self)
@@ -238,7 +239,7 @@ def _run_desktop(model: str | None, *, base_url: str | None = None, live_window:
             self._orb.login_requested.connect(self._start_login)
             self._orb.logout_requested.connect(self._sign_out)
             self._orb.quit_requested.connect(self.shutdown)
-            self._orb.moved.connect(lambda: self._pill.reanchor(self._orb) if self._pill.isVisible() else None)
+            self._orb.moved.connect(self._follow_orb)
 
             screen = app.primaryScreen()
             if screen:
@@ -252,6 +253,11 @@ def _run_desktop(model: str | None, *, base_url: str | None = None, live_window:
                 self._set_hands_free(True)
             if not auth.is_signed_in() and not self._client._use_api_key:
                 self._show_status("Right-click for Settings to add a provider", auto_hide_ms=4500)
+
+        def _follow_orb(self) -> None:
+            for window in (self._pill, self._card):
+                if window.isVisible():
+                    window.reanchor(self._orb)
 
         def _account_email(self) -> str | None:
             return (auth.account_email() or "ChatGPT") if auth.is_signed_in() else None
@@ -398,6 +404,7 @@ def _run_desktop(model: str | None, *, base_url: str | None = None, live_window:
             self._dark = bool(dark)
             self._orb.set_dark_mode(self._dark)
             self._pill.set_dark_mode(self._dark)
+            self._card.set_dark_mode(self._dark)
             if self._settings is not None:
                 self._settings.set_dark_mode(self._dark)
             save_env({"OPENDIVE_THEME": "dark" if self._dark else "light"})
@@ -600,6 +607,7 @@ def _run_desktop(model: str | None, *, base_url: str | None = None, live_window:
             self._busy = True
             self._goal_t0 = time.perf_counter()
             self._abort.clear()
+            self._card.hide()
             self._speaker.stop()
             self._voice.set_paused(True)
             self._set_state(FloatingOrb.THINKING)
@@ -675,6 +683,8 @@ def _run_desktop(model: str | None, *, base_url: str | None = None, live_window:
                 self._voice.set_paused(False)
                 self._set_state(FloatingOrb.IDLE)
             self._show_status(text, auto_hide_ms=max(3500, min(9000, 2200 + 35 * len(text))))
+            if not self._orb.fits_pill(text):
+                self._card.show_reply(text, self._orb)
             self._orb.flash_done(ok and not self._abort.is_set())
             if will_speak:
                 self._set_state(FloatingOrb.SPEAKING)
@@ -691,6 +701,8 @@ def _run_desktop(model: str | None, *, base_url: str | None = None, live_window:
                 self._cancel()
             elif self._orb._chat_open:
                 self._orb.toggle_chat(False)
+            else:
+                self._card.hide()
 
         def _cancel(self) -> None:
             self._abort.set()
@@ -752,6 +764,7 @@ def _run_desktop(model: str | None, *, base_url: str | None = None, live_window:
             self._overlay.close()
             self._cursor.close()
             self._pill.hide()
+            self._card.hide()
             if self._settings is not None:
                 self._settings.hide()
             self._orb.hide()
