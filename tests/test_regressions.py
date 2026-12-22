@@ -26,7 +26,7 @@ from opendive.realtime import RealtimeSession, Unavailable
 from opendive.client import (
     CancelledError, ClientError, CodexClient, UnreadableReply, _parse_step, claude_command,
 )
-from opendive.ui import ComputerUseOverlay, GhostCursor
+from opendive.ui import ComputerUseOverlay, GhostCursor, SettingsDialog
 from tests.test_opendive import _FakeCapture, _FakeDriver
 
 DONE = {"kind": "done", "say": "ok", "actions": []}
@@ -1101,3 +1101,14 @@ def test_47_live_mode_never_uses_openai_for_another_provider(provider, clean_env
         clean_env("OPENDIVE_API_BASE_URL", "http://localhost:1234/v1")
     with pytest.raises(Unavailable, match="needs the OpenAI API key provider"):
         RealtimeSession(CodexClient(), lambda: None)
+
+
+@pytest.mark.parametrize("provider,model,shown", [
+    ("gemini", "gemini-3.8-flash", opendive.DEFAULT_MODEL), ("claude_cli", "claude-opus-5-6", opendive.DEFAULT_MODEL),
+    ("api", "openrouter/some-model", "openrouter/some-model"),
+])
+def test_48_the_custom_api_tab_does_not_suggest_another_providers_model(desktop, clean_env, provider, model, shown):
+    clean_env("OPENDIVE_PROVIDER", provider)
+    dialog = SettingsDialog(email=None, model=model, active_provider=provider)
+    assert dialog._model_input.text() == shown
+    dialog.deleteLater()
