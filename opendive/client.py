@@ -305,6 +305,11 @@ class CodexClient:
         finally:
             stopped.set()
 
+    def forget_command_line(self) -> None:
+        """Stop using the --model and --base-url from the command line, because the user just chose others."""
+        with self._lock:
+            self._explicit_model = self._explicit_base_url = None
+
     def reload(self) -> None:
         with self._lock:
             self.model = self._explicit_model or env("OPENDIVE_MODEL", DEFAULT_MODEL)
