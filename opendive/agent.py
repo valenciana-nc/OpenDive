@@ -131,11 +131,17 @@ class SkydiveAgent:
         deadline = started + self.timeout_s
         note, last_sig, last_probe, stalled, active_cu = "", None, None, 0, False
         launcher: str | None = None  # text typed into the Run box or Windows search so far
+        # Where the pointer should be. Set from the first action to the end of the run, so moving the
+        # mouse stops the agent during keyboard steps and while the model is thinking too.
+        expected_cursor: tuple[int, int] | None = None
 
-        def check_cancel(expected_cursor: tuple[int, int] | None = None) -> None:
+        def took_mouse() -> bool:
+            return expected_cursor is not None and self.driver.user_moved_mouse(expected_cursor)
+
+        def check_cancel() -> None:
             if abort():
                 raise CancelledError("Stopped by user.")
-            if expected_cursor is not None and self.driver.user_moved_mouse(expected_cursor):
+            if took_mouse():
                 raise CancelledError("Paused — you took back the mouse.")
             if time.monotonic() >= deadline:
                 raise TimeoutError("Task reached its time budget.")
@@ -178,9 +184,15 @@ class SkydiveAgent:
                 frame = self.capture.grab(capture_point) if capture_point is not None else self.capture.grab()
                 title = self.driver.foreground_title()
                 emit("thinking", "Thinking…" if steps == 1 else "Checking screen…")
-                dec = self.client.decide(
-                    goal, frame.jpeg, window_title=title, history=list(history), note=note, should_abort=abort,
-                )
+                try:
+                    dec = self.client.decide(
+                        goal, frame.jpeg, window_title=title, history=list(history), note=note,
+                        should_abort=lambda: abort() or took_mouse(),
+                    )
+                except CancelledError:
+                    check_cancel()  # say which of the two it was
+                    raise
+                check_cancel()
                 kind, say, actions = dec["kind"], dec["say"], dec["actions"]
                 if kind in {"done", "answer", "ask"}:
                     reply = say or ("Done." if kind == "done" else "Need more details.")
@@ -214,18 +226,21 @@ class SkydiveAgent:
                 if reason:
                     if self.confirm is None or not self.confirm(reason, safety.describe_batch(actions, *window[:2])):
                         return RunReport(False, "ask", f"Confirmation required: {reason}", steps, total_actions, time.monotonic() - started)
+                    if active_cu:
+                        expected_cursor = self.driver.cursor_pos()  # the mouse was needed to answer
                     check_cancel()
 
                 if not active_cu:
+                    expected_cursor = self.driver.cursor_pos()
                     active_cu = True
                     emit("computer_use", True)
                 emit("status", say or _action_caption(actions[0]))
 
-                opened, expected_cursor, before_hwnd = False, None, self.driver.foreground_hwnd()
+                opened, before_hwnd = False, self.driver.foreground_hwnd()
                 current_hwnd = before_hwnd
                 executed_labels: list[str] = []
                 for idx, action in enumerate(actions):
-                    check_cancel(expected_cursor)
+                    check_cancel()
                     if idx > 0:
                         live_hwnd = self.driver.foreground_hwnd()
                         if live_hwnd and live_hwnd != before_hwnd:
@@ -243,7 +258,6 @@ class SkydiveAgent:
                         expected_cursor = new_cursor
                     if did_open:
                         opened = True
-                        expected_cursor = None
                     if did_exec:
                         total_actions += 1
                         executed_labels.append(action.get("label") or action.get("kind", ""))
@@ -260,7 +274,7 @@ class SkydiveAgent:
                 )
                 self._wait_for_settle(
                     frame.probe, before_hwnd, opened=opened, deadline=deadline,
-                    check_cancel=check_cancel, expected_cursor=expected_cursor, capture_point=capture_point,
+                    check_cancel=check_cancel, capture_point=capture_point,
                 )
 
             return RunReport(False, "stopped", "Reached maximum steps before finishing.", steps, total_actions, time.monotonic() - started)
@@ -340,13 +354,13 @@ class SkydiveAgent:
 
     def _wait_for_settle(
         self, before_probe, before_hwnd: int, *, opened: bool, deadline: float, check_cancel,
-        expected_cursor: tuple[int, int] | None = None, capture_point: tuple[int, int] | None = None,
+        capture_point: tuple[int, int] | None = None,
     ) -> None:
         max_wait, min_wait = (1.4, 0.25) if opened else (0.32, 0.06)
         start, prev, changed = time.monotonic(), before_probe, False
         end = min(deadline, start + max_wait)
         while time.monotonic() < end:
-            check_cancel(expected_cursor)
+            check_cancel()
             time.sleep(min(0.04, max(0.0, end - time.monotonic())))
             cur = self.capture.grab_probe(capture_point) if capture_point is not None else self.capture.grab_probe()
             elapsed = time.monotonic() - start

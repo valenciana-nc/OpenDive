@@ -9,6 +9,7 @@ import pytest
 
 from opendive import safety, win32_input
 from opendive.agent import SkydiveAgent
+from opendive.client import CancelledError
 from tests.test_opendive import _FakeCapture, _FakeDriver
 
 DONE = {"kind": "done", "say": "ok", "actions": []}
@@ -145,3 +146,38 @@ def test_04_an_approved_step_is_not_asked_about_twice():
     agent = make_agent(act({"kind": "open", "text": "notepad"}, {"kind": "key", "keys": ["delete"]}), DONE,
                        confirm=lambda reason, summary: asked.append(reason) or True)
     assert agent.run("go").ok and len(asked) == 1
+
+
+@pytest.mark.parametrize("step", [
+    {"kind": "key", "keys": ["tab"]}, {"kind": "type", "text": "abc"}, {"kind": "open", "text": "notepad"},
+])
+def test_05_moving_the_mouse_stops_keyboard_steps(step):
+    driver = _FakeDriver()
+    agent = make_agent(act(step, step), DONE, driver=driver)
+    for name in ("press_keys", "type_text", "launch"):
+        setattr(driver, name, lambda *_a: setattr(driver, "moved", True) or driver.calls.append("step"))
+    report = agent.run("go")
+    assert report.status == "cancelled" and "mouse" in report.reply and driver.calls.count("step") == 1
+
+
+def test_05_moving_the_mouse_stops_the_agent_while_the_model_thinks():
+    driver = _FakeDriver()
+    agent = make_agent(driver=driver)
+    replies = iter([act({"kind": "click", "x": 5, "y": 5})])
+
+    def decide(*_a, should_abort, **_k):
+        for reply in replies:
+            return reply
+        driver.moved = True
+        assert should_abort()
+        raise CancelledError("Stopped by user.")
+
+    agent.client.decide.side_effect = decide
+    report = agent.run("go")
+    assert report.status == "cancelled" and "mouse" in report.reply
+
+
+def test_05_moving_the_mouse_before_control_starts_is_fine():
+    driver = _FakeDriver()
+    driver.moved = True
+    assert make_agent({"kind": "answer", "say": "4", "actions": []}, driver=driver).run("2+2?").ok
