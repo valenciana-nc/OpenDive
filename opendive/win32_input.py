@@ -583,27 +583,17 @@ def launch(target: str) -> None:
     argv = [_strip_quotes(tok) for tok in shlex.split(value, posix=False)]
     if not argv or not argv[0]:
         raise ValueError("Empty launch command.")
+    # Text-mode programs get a window of their own that shows their output. Others ignore this flag.
+    options = {"shell": False, "creationflags": int(getattr(subprocess, "CREATE_NEW_CONSOLE", 0))}
     try:
-        subprocess.Popen(
-            argv,
-            shell=False,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=int(getattr(subprocess, "CREATE_NO_WINDOW", 0)),
-        )
+        subprocess.Popen(argv, **options)
     except FileNotFoundError:
         resolved = _resolve_app_path(argv[0])
         if not resolved:
             raise LaunchError(
                 f'No program called "{argv[0]}" was found. Press the win key, type the app\'s name and press enter instead.'
             ) from None
-        subprocess.Popen(
-            [resolved, *argv[1:]],
-            shell=False,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=int(getattr(subprocess, "CREATE_NO_WINDOW", 0)),
-        )
+        subprocess.Popen([resolved, *argv[1:]], **options)
 
 
 APP_USER_MODEL_ID = "OpenDive.Desktop"

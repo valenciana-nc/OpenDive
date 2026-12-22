@@ -5,6 +5,7 @@ import ctypes
 import json
 import os
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -852,3 +853,13 @@ def test_35_the_model_hears_that_input_was_blocked():
     report = agent.run("end the task")
     note = agent.client.decide.call_args.kwargs["note"]
     assert "Windows blocks input to taskmgr.exe." in note and "Executed" not in note and report.actions == 0
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="needs Windows")
+def test_36_a_launched_console_program_gets_a_visible_window(monkeypatch):
+    popen = MagicMock()
+    monkeypatch.setattr(win32_input.subprocess, "Popen", popen)
+    win32_input.launch("ping localhost")
+    options = popen.call_args.kwargs
+    assert options["creationflags"] == subprocess.CREATE_NEW_CONSOLE
+    assert not options["shell"] and "stdout" not in options  # redirected output would leave the window empty
