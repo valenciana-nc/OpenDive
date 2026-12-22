@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -1031,3 +1032,43 @@ def test_44_retired_models_are_not_offered():
     offered = {*opendive.client.CLAUDE_MODELS, *opendive.client.GEMINI_MODELS, *opendive.client.GROK_MODELS}
     assert not any(name.startswith(("gemini-2", "grok-2", "claude-sonnet-4", "claude-opus-4")) for name in offered)
     assert {"claude-sonnet-5-6", "gemini-3.8-flash", "grok-4.7"} <= offered
+
+
+@pytest.fixture
+def model_server():
+    """A local model that answers at once. ``connections`` counts how often a client connected."""
+    rig = SimpleNamespace(connections=0)
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def setup(self):
+            rig.connections += 1
+            super().setup()
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(SAY_HI)))
+            self.end_headers()
+            self.wfile.write(SAY_HI.encode())
+
+        def log_message(self, *_args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    rig.url = f"http://127.0.0.1:{server.server_port}/v1"
+    yield rig
+    server.shutdown()
+    server.server_close()
+
+
+def test_45_commands_share_one_connection(model_server):
+    client, replies = CodexClient(model="m", base_url=model_server.url), []
+    for _ in range(3):  # the app runs every command on a new thread
+        command = threading.Thread(target=lambda: replies.append(client.decide("hi", b"jpg")["say"]))
+        command.start()
+        command.join(10)
+    assert replies == ["Hi"] * 3 and model_server.connections == 1
