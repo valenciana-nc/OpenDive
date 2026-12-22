@@ -9,6 +9,7 @@ import uuid
 from collections import deque
 from typing import Callable
 
+from . import safety
 from .client import ClientError, CodexClient
 
 DEFAULT_LIVE_MODEL = "gpt-realtime-2.1"
@@ -89,13 +90,14 @@ class _Socket:
 
 
 class RealtimeSession:
-    def __init__(self, client: CodexClient, check: Callable[[], None]):
+    def __init__(self, client: CodexClient, check: Callable[[], None], *, safety_level: str = safety.DEFAULT_LEVEL):
         if not client._use_api_key or client._is_custom_compat():
             raise Unavailable("Live needs the OpenAI API key provider. ChatGPT and custom endpoints use screenshots.")
         self.model = client._explicit_model or DEFAULT_LIVE_MODEL
         if self.model not in LIVE_MODELS:
             raise Unavailable("Unsupported live model. Choose " + " or ".join(sorted(LIVE_MODELS)) + ".")
         self.check = check
+        self.safety_level = safety.normalize_level(safety_level)
         self.key = (client._api_key or "").strip()
         try:
             self.key.encode("ascii")
@@ -126,7 +128,11 @@ class RealtimeSession:
         self.check()
         self.socket.send(json.dumps({
             "type": "session.update",
-            "session": {"type": "realtime", "output_modalities": ["text"], "instructions": INSTRUCTIONS},
+            "session": {
+                "type": "realtime",
+                "output_modalities": ["text"],
+                "instructions": INSTRUCTIONS + " " + safety.prompt_guidance(self.safety_level),
+            },
         }))
         self._event("session.updated", deadline)
 

@@ -12,7 +12,7 @@ import threading
 import time
 from dataclasses import asdict
 
-from opendive import DEFAULT_MODEL, ROOT, auth, env, env_bool, env_float, env_int, hotkeys, save_env, user_data_dir
+from opendive import DEFAULT_MODEL, ROOT, auth, env, env_bool, env_float, env_int, hotkeys, safety, save_env, user_data_dir
 from opendive.agent import SkydiveAgent
 from opendive.capture import ScreenCapture
 from opendive.client import CodexClient
@@ -23,14 +23,17 @@ log = logging.getLogger("opendive")
 ICON_PATH = ROOT / "assets" / "opendive_logo.ico"
 
 
-def _cli_confirm(reason: str, summary: str) -> bool:
+def _cli_confirm(reason: str, summary: str) -> bool | str:
     if not sys.stdin.isatty():
         return False
-    ans = input(f"[Confirm] {reason}\nActions: {summary}\nAllow? [y/N] ")
-    return ans.strip().lower() in {"y", "yes"}
+    ans = input(f"[Confirm] {reason}\nActions: {summary}\nAllow? [y/N/a(ll for task)] ")
+    choice = ans.strip().lower()
+    if choice in {"a", "all", "task"}:
+        return safety.APPROVE_TASK
+    return choice in {"y", "yes"}
 
 
-def _approval_box(reason: str, summary: str, abort: threading.Event) -> bool:
+def _approval_box(reason: str, summary: str, abort: threading.Event, *, allow_task: bool = True) -> bool | str:
     from PyQt6.QtCore import Qt, QTimer
     from PyQt6.QtWidgets import QMessageBox
 
@@ -41,6 +44,7 @@ def _approval_box(reason: str, summary: str, abort: threading.Event) -> bool:
     box.setTextFormat(Qt.TextFormat.PlainText)
     box.setText(f"{reason}\n\n{summary}")
     box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+    task_btn = box.addButton("Allow for this task", QMessageBox.ButtonRole.AcceptRole) if allow_task else None
     box.setDefaultButton(QMessageBox.StandardButton.No)
     # It has no parent window, so without this it can open behind the app that OpenDive is controlling.
     box.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint)
@@ -48,12 +52,20 @@ def _approval_box(reason: str, summary: str, abort: threading.Event) -> bool:
     timer.timeout.connect(lambda: box.reject() if abort.is_set() else None)
     timer.start(50)
     try:
-        return box.exec() == QMessageBox.StandardButton.Yes and not abort.is_set()
+        res = box.exec()
+        if abort.is_set():
+            return False
+        if task_btn is not None and box.clickedButton() is task_btn:
+            return safety.APPROVE_TASK
+        return res == QMessageBox.StandardButton.Yes
     finally:
         timer.stop()
 
 
-def _run_cli(goal: str, *, model: str | None, base_url: str | None = None, live_window: str | None = None) -> int:
+def _run_cli(
+    goal: str, *, model: str | None, base_url: str | None = None, live_window: str | None = None,
+    safety_level: str | None = None,
+) -> int:
     enable_dpi_awareness()
     abort = threading.Event()
     app = pill = listener = None
@@ -70,7 +82,8 @@ def _run_cli(goal: str, *, model: str | None, base_url: str | None = None, live_
             app.setQuitOnLastWindowClosed(False)
             pill = StatusPill()
             pill.move(20, 20)
-        return _approval_box(reason, summary, abort)
+        allow_task = not str(reason).startswith("Allow live capture")
+        return _approval_box(reason, summary, abort, allow_task=allow_task)
 
     def on_event(kind, value):
         if kind in {"status", "thinking", "timing"}:
@@ -87,6 +100,7 @@ def _run_cli(goal: str, *, model: str | None, base_url: str | None = None, live_
             app.processEvents()
         return abort.is_set()
 
+    resolved_safety = safety.normalize_level(safety_level or env("OPENDIVE_SAFETY_LEVEL", safety.DEFAULT_LEVEL))
     agent = SkydiveAgent(
         client=CodexClient(model=model, base_url=base_url),
         capture=ScreenCapture(max_edge=env_int("OPENDIVE_MAX_EDGE", 1280, minimum=320)),
@@ -94,6 +108,7 @@ def _run_cli(goal: str, *, model: str | None, base_url: str | None = None, live_
         live_window=live_window,
         max_steps=env_int("OPENDIVE_MAX_STEPS", 25, minimum=1),
         timeout_s=env_float("OPENDIVE_TIMEOUT_SEC", 180.0, minimum=5.0),
+        safety_level=resolved_safety,
     )
     try:
         listener = hotkeys.listen(lambda key: abort.set() if hotkeys.key_name(key) == "esc" else None)
@@ -182,7 +197,10 @@ def _log_uncaught(exc_type, exc, tb) -> None:
     log.critical("Unexpected error", exc_info=(exc_type, exc, tb))
 
 
-def _run_desktop(model: str | None, *, base_url: str | None = None, live_window: str | None = None) -> int:
+def _run_desktop(
+    model: str | None, *, base_url: str | None = None, live_window: str | None = None,
+    safety_level: str | None = None,
+) -> int:
     mutex = _acquire_single_instance_mutex()
     if mutex == 0:
         log.info("OpenDive is already running; asking it to show the orb.")
@@ -239,12 +257,20 @@ def _run_desktop(model: str | None, *, base_url: str | None = None, live_window:
             self._speak_replies = env_bool("OPENDIVE_SPEAK_REPLIES", False)
             self._barge_in = env_bool("OPENDIVE_BARGE_IN", False)
             self._dark = env("OPENDIVE_THEME", "light").lower() == "dark"
+            env_safety = safety.normalize_level(env("OPENDIVE_SAFETY_LEVEL", safety.DEFAULT_LEVEL))
+            self._safety_level = safety.normalize_level(safety_level or env_safety)
+            self._safety_session_only = (
+                bool(safety_level) and self._safety_level == "unrestricted" and env_safety != "unrestricted"
+            )
             set_orb_color(env("OPENDIVE_ORB_COLOR", "purple").lower())
             self._client = CodexClient(model=model, base_url=base_url)
-            self._orb = FloatingOrb(account_label=self._account_email, dark=self._dark)
+            self._orb = FloatingOrb(
+                account_label=self._account_email, dark=self._dark, safety_level=self._safety_level,
+            )
             self._pill = StatusPill(dark=self._dark)
             self._card = ReplyCard(dark=self._dark)
             self._overlay = ComputerUseOverlay(app)
+            self._overlay.set_unrestricted(self._safety_level == "unrestricted")
             self._cursor = GhostCursor(app)
             self._hide_timer = QTimer(self)
             self._hide_timer.setSingleShot(True)
@@ -256,6 +282,7 @@ def _run_desktop(model: str | None, *, base_url: str | None = None, live_window:
                 live_window=live_window,
                 max_steps=env_int("OPENDIVE_MAX_STEPS", 25, minimum=1),
                 timeout_s=env_float("OPENDIVE_TIMEOUT_SEC", 180.0, minimum=5.0),
+                safety_level=self._safety_level,
             )
             self._transcribing = False
             self._voice_serial = 0
@@ -290,6 +317,7 @@ def _run_desktop(model: str | None, *, base_url: str | None = None, live_window:
             self._orb.hands_free_toggled.connect(self._set_hands_free)
             self._orb.muted_changed.connect(self._on_muted)
             self._orb.dark_mode_toggled.connect(self._set_dark_mode)
+            self._orb.safety_level_requested.connect(self._on_orb_safety_level)
             self._orb.login_requested.connect(self._start_login)
             self._orb.logout_requested.connect(self._sign_out)
             self._orb.quit_requested.connect(self.shutdown)
@@ -358,6 +386,8 @@ def _run_desktop(model: str | None, *, base_url: str | None = None, live_window:
                     speak_replies=self._speak_replies,
                     listen_on_start=env_bool("OPENDIVE_VOICE_LISTEN", False),
                     barge_in=self._barge_in,
+                    safety_level=self._safety_level,
+                    safety_session_only=self._safety_session_only,
                 )
                 dlg.setWindowIcon(icon)
                 dlg.chatgpt_login_requested.connect(self._start_login)
@@ -373,6 +403,7 @@ def _run_desktop(model: str | None, *, base_url: str | None = None, live_window:
                 dlg.listen_on_start_toggled.connect(
                     lambda on: self._save({"OPENDIVE_VOICE_LISTEN": "1" if on else "0"}))
                 dlg.barge_in_toggled.connect(self._set_barge_in)
+                dlg.safety_level_changed.connect(self._set_safety_level)
                 dlg.finished.connect(self._settings_closed)
                 self._settings = dlg
                 self._refresh_account()
@@ -419,6 +450,33 @@ def _run_desktop(model: str | None, *, base_url: str | None = None, live_window:
         def _set_barge_in(self, on: bool) -> None:
             self._barge_in = bool(on)
             self._save({"OPENDIVE_BARGE_IN": "1" if on else "0"})
+
+        def _on_orb_safety_level(self, level: str) -> None:
+            lvl = safety.normalize_level(level)
+            if lvl == "unrestricted" and self._safety_level != "unrestricted":
+                self._open_settings()
+                if self._settings is not None:
+                    self._settings.prompt_unrestricted()
+                return
+            self._set_safety_level(lvl, session_only=False)
+
+        def _set_safety_level(self, level: str, session_only: bool = False) -> None:
+            lvl = safety.normalize_level(level)
+            self._safety_level = lvl
+            self._safety_session_only = bool(session_only) if lvl == "unrestricted" else False
+            self._agent.safety_level = lvl
+            self._orb.set_safety_level(lvl)
+            self._overlay.set_unrestricted(lvl == "unrestricted")
+            if self._settings is not None:
+                self._settings.set_safety_level(lvl, session_only=self._safety_session_only)
+            if lvl == "unrestricted" and self._safety_session_only:
+                self._save({"OPENDIVE_SAFETY_LEVEL": safety.DEFAULT_LEVEL})
+                if not self._busy:
+                    self._show_status("Unrestricted for this session (resets on restart)", auto_hide_ms=4000)
+            else:
+                self._save({"OPENDIVE_SAFETY_LEVEL": lvl})
+                if not self._busy:
+                    self._show_status(f"Safety: {safety.LEVEL_LABELS[lvl]}", auto_hide_ms=2600)
 
         def _use_chatgpt_provider(self) -> None:
             updates = {"OPENDIVE_PROVIDER": "chatgpt", "OPENDIVE_USE_API_KEY": "0", "OPENDIVE_USE_LOCAL": "0"}
@@ -705,20 +763,23 @@ def _run_desktop(model: str | None, *, base_url: str | None = None, live_window:
             question = report.status == "ask" and not self._declined
             self.sig_reply.emit(report.reply, report.ok, question)
 
-        def _confirm(self, reason: str, summary: str) -> bool:
-            req = {"reason": reason, "summary": summary, "event": threading.Event(), "ok": False}
+        def _confirm(self, reason: str, summary: str) -> bool | str:
+            req: dict[str, object] = {"reason": reason, "summary": summary, "event": threading.Event(), "ok": False}
             self.sig_approval.emit(req)
             while not req["event"].wait(0.05):
                 if self._abort.is_set():
                     return False
             self._declined = not req["ok"]
-            return bool(req["ok"]) and not self._abort.is_set()
+            if self._abort.is_set() or not req["ok"]:
+                return False
+            return req["ok"]
 
         @pyqtSlot(object)
         def _show_approval(self, req: dict) -> None:
             self._orb.set_attention(True)
             try:
-                req["ok"] = _approval_box(req["reason"], req["summary"], self._abort)
+                allow_task = not str(req["reason"]).startswith("Allow live capture")
+                req["ok"] = _approval_box(req["reason"], req["summary"], self._abort, allow_task=allow_task)
             finally:
                 self._orb.set_attention(False)
                 req["event"].set()
@@ -897,6 +958,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="Override OpenAI-compatible or local server base URL (e.g. http://localhost:11434/v1)")
     parser.add_argument("--live-window", metavar="TITLE",
                         help="Opt into OpenAI Realtime for one exact Windows test window title (API key required)")
+    parser.add_argument("--safety-level", choices=safety.LEVELS, default=None,
+                        help=f"Safety restriction level: {', '.join(safety.LEVELS)} (default: {safety.DEFAULT_LEVEL})")
     parser.add_argument("--login", action="store_true", help="Sign in with ChatGPT subscription OAuth")
     parser.add_argument("--logout", action="store_true", help="Sign out and clear stored token")
     parser.add_argument("--background", action="store_true", help=argparse.SUPPRESS)  # kept for old shortcuts
@@ -912,8 +975,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Signed in as {auth.account_email() or 'ChatGPT'}.")
         return 0
     if args.goal:
-        return _run_cli(" ".join(args.goal), model=args.model, base_url=args.base_url, live_window=args.live_window)
-    return _run_desktop(model=args.model, base_url=args.base_url, live_window=args.live_window)
+        return _run_cli(
+            " ".join(args.goal), model=args.model, base_url=args.base_url,
+            live_window=args.live_window, safety_level=args.safety_level,
+        )
+    return _run_desktop(
+        model=args.model, base_url=args.base_url, live_window=args.live_window, safety_level=args.safety_level,
+    )
 
 
 if __name__ == "__main__":

@@ -183,6 +183,7 @@ def test_stale_key_focus(rig):
 
 def test_key_is_approved_then_reverified(rig):
     agent, wire, feed, _ = rig
+    agent.safety_level = "balanced"
     wire.results[0] = act(dict(KEY, keys=["delete"]))
     assert agent.run("demo").ok
     assert agent.confirm.call_count == 2
@@ -406,6 +407,7 @@ def test_parse_decision_strips_markdown_fences_and_realtime_prunes_old_frames(ri
 
 def test_mid_run_confirm_resyncs_cursor_after_dialog_click(rig):
     agent, wire, _, _ = rig
+    agent.safety_level = "balanced"
     wire.results = deque([act(dict(KEY, keys=["delete"])), DONE])
 
     # Simulate user moving mouse to click "Yes" in the modal confirmation dialog.
@@ -417,5 +419,5 @@ def test_mid_run_confirm_resyncs_cursor_after_dialog_click(rig):
 
     agent.confirm.side_effect = confirm_and_move
     report = agent.run("delete item")
-    assert report.ok
+    assert report.ok and agent.confirm.call_count == 2
     agent.driver.press_keys.assert_called_once_with(["delete"])

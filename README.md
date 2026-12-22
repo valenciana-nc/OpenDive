@@ -41,13 +41,14 @@ The default English model recognizes phrases such as “Open my YT”. YouTube M
 
 ## Settings
 
-The Settings popup is the only window OpenDive has. It has three sections:
+The Settings popup is the only window OpenDive has. It has four sections:
 
 - **Provider**: sign in with ChatGPT, connect a **Local model** (Ollama, LM Studio, or llama.cpp with built-in model detection and no API key required), or save an OpenAI-compatible API key, base URL and model (OpenAI, OpenRouter, xAI, Gemini).
 - **Appearance**: light or dark theme, and the orb color (purple, blue, teal, green, pink or orange).
 - **Voice**: start hands-free listening at launch, speak replies aloud, and interrupt spoken replies by talking (with headphones).
+- **Safety**: choose a restriction level — **Restricted** (blocks shells, terminals, scripts, and system tools; confirms every mutating action), **Balanced** (confirms commits, Delete, terminal/editor Enter, and risky launches), **Trusted** *(default)* (runs routine UI, editor, Delete key, and non-destructive terminal work automatically while still confirming high-impact actions like messages, payments, deletes, destructive commands, and system tools), or **Unrestricted** (skips confirmation dialogs after an explicit opt-in warning, with a session-only reset option and a visible indicator on the orb). Confirmation dialogs also offer **Allow for this task** to approve remaining confirmations for the current request only.
 
-Choices are saved to `.env` and apply right away.
+Choices are saved to `.env` and apply right away. You can also switch levels from the orb's right-click **Safety** menu or pass `--safety-level restricted|balanced|trusted|unrestricted` on the command line.
 
 ## Developer setup
 

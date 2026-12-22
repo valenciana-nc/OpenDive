@@ -83,7 +83,8 @@ class LiveRun:
     def run(self):
         try:
             self.check()
-            session = RealtimeSession(self.agent.client, self.check)
+            level = getattr(self.agent, "safety_level", safety.DEFAULT_LEVEL)
+            session = RealtimeSession(self.agent.client, self.check, safety_level=level)
             if sys.platform != "win32":
                 raise ScopeError("Live window capture needs Windows.")
             self.target = Window.select(self.agent.live_window)
@@ -123,6 +124,7 @@ class LiveRun:
 
     def loop(self, feed, session):
         version, last_digest, last_jpeg, note = 0, None, None, "No actions yet."
+        task_approved = False
         until = time.monotonic() + UNCHANGED_TIMEOUT
         while self.steps < self.agent.max_steps:
             self.check()
@@ -156,12 +158,18 @@ class LiveRun:
             if decision["kind"] != "act":
                 return self.report(decision["kind"], decision["say"] or "Finished.")
             action = decision["actions"][0]
-            reason = safety.check_batch([action], self.target.title, process_name(self.target.pid))
+            level = getattr(self.agent, "safety_level", safety.DEFAULT_LEVEL)
+            dec = safety.evaluate_action(action, self.target.title, process_name(self.target.pid), level=level)
+            if dec.blocked:
+                return self.report("stopped", f"Blocked in {safety.LEVEL_LABELS[level]} mode: {dec.reason}")
+            reason = dec.reason if dec.needs_confirm else ""
             waited = 0.0
-            if reason:
+            if reason and not task_approved:
                 asked = time.monotonic()
                 allowed = self.agent.confirm and self.ask(
                     feed.confirm, self.agent.confirm, reason, safety.describe(action))
+                if allowed == safety.APPROVE_TASK:
+                    task_approved = True
                 if not allowed:
                     if self.abort():
                         raise CancelledError("Stopped by user.")

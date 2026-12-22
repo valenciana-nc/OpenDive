@@ -19,7 +19,7 @@ from urllib.parse import urlsplit
 
 import requests
 
-from . import DEFAULT_EFFORT, DEFAULT_MODEL, auth, env, env_bool
+from . import DEFAULT_EFFORT, DEFAULT_MODEL, auth, env, env_bool, safety
 
 CODEX_URL = "https://chatgpt.com/backend-api/codex/responses"
 API_URL = "https://api.openai.com/v1/responses"
@@ -185,6 +185,10 @@ SYSTEM_PROMPT = (
     "- Set confirm=true on destructive/consequential actions (send, pay, delete, install).\n"
     "- Return kind='done' once complete with a brief spoken confirmation in 'say'; kind='ask' only if truly blocked."
 )
+
+
+def _system_prompt(safety_level: str | None = None) -> str:
+    return SYSTEM_PROMPT + "\n- " + safety.prompt_guidance(safety_level)
 
 _ACTION_SCHEMA = {
     "type": "object",
@@ -471,23 +475,26 @@ class CodexClient:
     def decide(
         self, goal: str, jpeg: bytes, *, window_title: str = "", history: list[dict[str, Any]] | None = None,
         note: str = "", should_abort: Callable[[], bool] | None = None,
+        safety_level: str = safety.DEFAULT_LEVEL,
     ) -> dict[str, Any]:
         abort = should_abort or (lambda: False)
         model, effort, fast, use_api_key, api_key, base_url, provider = self._snapshot()
         if provider in KEY_PROVIDERS and not api_key:
             raise ClientError(f"Add your {KEY_PROVIDERS[provider]} key in Settings, or choose another provider.")
+        system_prompt = _system_prompt(safety_level)
         prompt = f"Goal: {goal}" + (f"\nActive window: {window_title}" if window_title else "") + (f"\nLast step: {note}" if note else "")
         b64_jpeg = base64.b64encode(jpeg).decode("ascii")
         if provider == "claude_cli":
             return _parse_step(self._interruptible(
-                lambda stopped: self._decide_claude_cli(model, prompt, b64_jpeg, history=history, abort=stopped), abort))
+                lambda stopped: self._decide_claude_cli(
+                    model, prompt, b64_jpeg, history=history, abort=stopped, system_prompt=system_prompt), abort))
         if use_api_key and is_anthropic_base_url(base_url):
             msgs = _anthropic_messages(prompt, b64_jpeg, history=history)
             body: dict[str, Any] = {
                 "model": model,
                 "max_tokens": ANTHROPIC_MAX_TOKENS,
                 "stream": True,
-                "system": SYSTEM_PROMPT + "\nReturn ONLY valid JSON matching:\n" + json.dumps(STEP_SCHEMA),
+                "system": system_prompt + "\nReturn ONLY valid JSON matching:\n" + json.dumps(STEP_SCHEMA),
                 "messages": msgs,
             }
             return _parse_step(self._stream_request(body, abort, use_api_key=use_api_key, api_key=api_key, base_url=base_url))
@@ -495,7 +502,7 @@ class CodexClient:
         data_url = f"data:image/jpeg;base64,{b64_jpeg}"
         if is_custom:
             msgs = [
-                {"role": "system", "content": SYSTEM_PROMPT + "\nReturn ONLY valid JSON matching:\n" + json.dumps(STEP_SCHEMA)},
+                {"role": "system", "content": system_prompt + "\nReturn ONLY valid JSON matching:\n" + json.dumps(STEP_SCHEMA)},
             ]
             for h in list(history or ())[-8:]:
                 txt = " ".join(c.get("text", "") for c in (h.get("content") or ()) if isinstance(c, dict))
@@ -514,7 +521,7 @@ class CodexClient:
             "content": [{"type": "input_text", "text": prompt}, {"type": "input_image", "image_url": data_url}],
         }]
         body = {
-            "model": model, "store": False, "stream": True, "instructions": SYSTEM_PROMPT, "input": items,
+            "model": model, "store": False, "stream": True, "instructions": system_prompt, "input": items,
             "reasoning": {"effort": effort},
             "text": {"format": {"type": "json_schema", "name": "opendive_step", "strict": True, "schema": STEP_SCHEMA}},
         }
@@ -524,7 +531,7 @@ class CodexClient:
 
     def _decide_claude_cli(
         self, model: str, prompt: str, b64_jpeg: str, *, history: list[dict[str, Any]] | None = None,
-        abort: Callable[[], bool],
+        abort: Callable[[], bool], system_prompt: str = SYSTEM_PROMPT,
     ) -> str:
         cli = find_claude_cli()
         if not cli:
@@ -557,7 +564,7 @@ class CodexClient:
             "--verbose",
             "--tools", "",
             "--no-session-persistence",
-            "--system-prompt", SYSTEM_PROMPT + "\nReturn ONLY valid JSON matching:\n" + json.dumps(STEP_SCHEMA),
+            "--system-prompt", system_prompt + "\nReturn ONLY valid JSON matching:\n" + json.dumps(STEP_SCHEMA),
         ]
         if model:
             cmd.extend(["--model", model])

@@ -14,7 +14,7 @@ from .client import CancelledError, CodexClient, UnreadableReply
 
 log = logging.getLogger("opendive.agent")
 
-ConfirmFn = Callable[[str, str], bool]
+ConfirmFn = Callable[[str, str], bool | str]
 EventFn = Callable[[str, Any], None]
 
 
@@ -110,14 +110,23 @@ class SkydiveAgent:
     def __init__(
         self, *, client: CodexClient | None = None, capture: ScreenCapture | None = None,
         driver: Any = win32_input, confirm: ConfirmFn | None = None, max_steps: int = 25, timeout_s: float = 180.0,
-        live_window: str | None = None,
+        live_window: str | None = None, safety_level: str = safety.DEFAULT_LEVEL,
     ) -> None:
         self.client = client or CodexClient()
         self.capture = capture or ScreenCapture()
         self.driver, self.confirm = driver, confirm
         self.live_window = live_window
+        self._safety_level = safety.normalize_level(safety_level)
         self.max_steps, self.timeout_s = max(1, int(max_steps)), max(5.0, float(timeout_s))
         self._histories: dict[int, deque[dict[str, Any]]] = {}
+
+    @property
+    def safety_level(self) -> str:
+        return self._safety_level
+
+    @safety_level.setter
+    def safety_level(self, value: str) -> None:
+        self._safety_level = safety.normalize_level(value)
 
     def run(
         self, goal: str, *, chat_id: int = 0, should_abort: Callable[[], bool] | None = None, on_event: EventFn | None = None,
@@ -132,6 +141,9 @@ class SkydiveAgent:
         note, last_sig, last_probe, stalled, active_cu = "", None, None, 0, False
         unreadable = 0  # model replies in a row that made no sense
         launcher: str | None = None  # text typed into the Run box or Windows search so far
+        terminal_typed: str | None = None  # text typed before Enter in the active terminal/editor
+        last_term_hwnd = 0
+        task_approved = False
         # Where the pointer should be. Set from the first action to the end of the run, so moving the
         # mouse stops the agent during keyboard steps and while the model is thinking too.
         expected_cursor: tuple[int, int] | None = None
@@ -149,10 +161,18 @@ class SkydiveAgent:
 
         def allowed(reason: str, summary: str) -> bool:
             """Ask the user. The time they take to answer does not count toward the time limit."""
-            nonlocal deadline
+            nonlocal deadline, task_approved
+            if task_approved:
+                return True
             asked = time.monotonic()
             try:
-                return self.confirm is not None and self.confirm(reason, summary)
+                if self.confirm is None:
+                    return False
+                ans = self.confirm(reason, summary)
+                if ans == safety.APPROVE_TASK:
+                    task_approved = True
+                    return True
+                return bool(ans)
             finally:
                 deadline += time.monotonic() - asked
 
@@ -170,7 +190,7 @@ class SkydiveAgent:
                 name, url = target
                 steps = 1
                 action = {"kind": "open", "text": url, "label": f"Open {name}"}
-                reason = safety.check_batch([action], "")
+                reason = safety.check_batch([action], "", level=self.safety_level)
                 if reason and not allowed(reason, action["label"]):
                     return finish("ask", f"Confirmation required: {reason}")
                 emit("status", f"Opening {name}…")
@@ -200,6 +220,7 @@ class SkydiveAgent:
                     dec = self.client.decide(
                         goal, frame.jpeg, window_title=title, history=list(history), note=note,
                         should_abort=lambda: abort() or took_mouse() or time.monotonic() >= deadline,
+                        safety_level=self.safety_level,
                     )
                 except CancelledError:
                     check_cancel()  # say which of the three it was
@@ -241,10 +262,21 @@ class SkydiveAgent:
                     if say and not str(a.get("label") or "").strip():
                         a["label"] = say  # the policy reads labels, so an unlabelled step borrows the caption
                 # Judge the window that is in front now; it may have changed while the model was thinking.
-                window = self._window(self.driver.foreground_hwnd())
-                reasons = safety.batch_reasons(actions, *window, typed=launcher)
+                level = self.safety_level
+                front_hwnd = self.driver.foreground_hwnd()
+                if front_hwnd != last_term_hwnd:
+                    terminal_typed = None
+                    last_term_hwnd = front_hwnd
+                window = self._window(front_hwnd)
+                decisions = safety.batch_decisions(
+                    actions, *window, typed=launcher, terminal_typed=terminal_typed, level=level,
+                )
+                blocked = list(dict.fromkeys(d.reason for d in decisions if d.blocked and d.reason))
+                if blocked:
+                    return finish("stopped", f"Blocked in {safety.LEVEL_LABELS[level]} mode: " + "\n".join(blocked))
+                reasons = [d.reason if d.needs_confirm else "" for d in decisions]
                 reason = "\n".join(dict.fromkeys(filter(None, reasons)))
-                if reason:
+                if reason and not task_approved:
                     if not allowed(reason, safety.describe_batch(actions, *window[:2])):
                         return finish("ask", f"Confirmation required: {reason}")
                     if active_cu:
@@ -266,12 +298,19 @@ class SkydiveAgent:
                     if idx > 0:
                         live_hwnd = self.driver.foreground_hwnd()
                         if live_hwnd and live_hwnd != before_hwnd:
+                            if live_hwnd != current_hwnd:
+                                terminal_typed = None
                             window = self._window(live_hwnd)
-                            mid_reason = safety.check_action(action, *window, typed=launcher)
-                            if mid_reason and mid_reason != reasons[idx]:  # not already approved with the batch
+                            mid_level = self.safety_level
+                            mid_dec = safety.evaluate_action(
+                                action, *window, typed=launcher, terminal_typed=terminal_typed, level=mid_level,
+                            )
+                            if mid_dec.blocked:
+                                return finish("stopped", f"Blocked in {safety.LEVEL_LABELS[mid_level]} mode: {mid_dec.reason}")
+                            if mid_dec.needs_confirm and mid_dec.reason != reasons[idx] and not task_approved:
                                 summary = safety.describe_batch([action], *window[:2])
-                                if not allowed(mid_reason, summary):
-                                    return finish("ask", f"Confirmation required: {mid_reason}")
+                                if not allowed(mid_dec.reason, summary):
+                                    return finish("ask", f"Confirmation required: {mid_dec.reason}")
                                 expected_cursor = self.driver.cursor_pos()  # the mouse was needed to answer
                                 check_cancel()
                             current_hwnd = live_hwnd
@@ -283,6 +322,8 @@ class SkydiveAgent:
                         log.warning("Step failed (%s): %s", action.get("kind"), exc)
                         break
                     launcher = safety.follow_launcher(action, launcher)
+                    terminal_typed = safety.follow_terminal(action, terminal_typed)
+                    last_term_hwnd = current_hwnd
                     if new_cursor is not None:
                         expected_cursor = new_cursor
                     if did_open:

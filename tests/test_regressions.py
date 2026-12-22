@@ -47,7 +47,7 @@ def make_agent(*decisions, driver=None, confirm=None, **options):
     "chrome --load-extension=C:/x", "notepad C:/secret.txt", "http://[broken",
 ])
 def test_01_programs_that_can_run_code_need_approval(command):
-    assert safety.check_action({"kind": "open", "text": command, "label": "Open calculator"})
+    assert safety.check_action({"kind": "open", "text": command, "label": "Open calculator"}, level="balanced")
 
 
 @pytest.mark.parametrize("command", [
@@ -67,9 +67,9 @@ RUN_BOX = {"kind": "key", "keys": ["win", "r"]}
     ("me@pc: ~", "windowsterminal.exe"), ("main.py - Visual Studio Code", "code.exe"), ("pwsh", ""),
 ])
 def test_02_enter_needs_approval_in_every_terminal(title, process):
-    assert safety.check_action({"kind": "type", "text": "dir\n"}, title, process)
-    assert safety.check_action(ENTER, title, process)
-    assert not safety.check_action({"kind": "type", "text": "dir"}, title, process)
+    assert safety.check_action({"kind": "type", "text": "dir\n"}, title, process, level="balanced")
+    assert safety.check_action(ENTER, title, process, level="balanced")
+    assert not safety.check_action({"kind": "type", "text": "dir"}, title, process, level="balanced")
 
 
 def test_02_run_box_and_search_are_judged_by_what_was_typed():
@@ -159,7 +159,7 @@ def test_04_hidden_characters_and_long_text_are_visible():
 def test_04_an_approved_step_is_not_asked_about_twice():
     asked = []
     agent = make_agent(act({"kind": "open", "text": "notepad"}, {"kind": "key", "keys": ["delete"]}), DONE,
-                       confirm=lambda reason, summary: asked.append(reason) or True)
+                       confirm=lambda reason, summary: asked.append(reason) or True, safety_level="balanced")
     assert agent.run("go").ok and len(asked) == 1
 
 
@@ -518,15 +518,18 @@ def test_18_clicking_yes_during_a_batch_is_not_a_takeover():
         driver.title, driver.identity = "Terminal", ("windowsterminal.exe", "")
         return x, y
 
+    asked = []
+
     def confirm(_reason, _summary):
+        asked.append(_reason)
         driver.pointer = (900, 500)  # the user moves to the Yes button
         return True
 
     driver.click = click
     agent = make_agent(act({"kind": "click", "x": 5, "y": 5}, {"kind": "type", "text": "dir\n"}), DONE, driver=driver,
-                       confirm=confirm)
+                       confirm=confirm, safety_level="balanced")
     report = agent.run("list files")
-    assert report.ok and ("type", "dir\n") in driver.calls
+    assert report.ok and len(asked) == 1 and ("type", "dir\n") in driver.calls
 
 
 def test_19_text_sent_while_busy_is_kept(desktop):

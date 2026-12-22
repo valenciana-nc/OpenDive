@@ -1,10 +1,89 @@
-"""Zero-latency inline safety policy for desktop action batches."""
+"""Zero-latency inline safety policy with configurable restriction levels for desktop action batches."""
 from __future__ import annotations
 
 import re
 import shlex
+from dataclasses import dataclass
 from pathlib import PureWindowsPath
 from urllib.parse import urlsplit
+
+LEVELS: tuple[str, ...] = ("restricted", "balanced", "trusted", "unrestricted")
+DEFAULT_LEVEL = "trusted"
+APPROVE_TASK = "task"
+
+LEVEL_LABELS: dict[str, str] = {
+    "restricted": "Restricted",
+    "balanced": "Balanced",
+    "trusted": "Trusted",
+    "unrestricted": "Unrestricted",
+}
+
+LEVEL_DESCRIPTIONS: dict[str, str] = {
+    "restricted": (
+        "Blocks shells, terminals, scripts, non-web protocols, and system tools. "
+        "Asks for approval before every click, key press, typed input, or app launch."
+    ),
+    "balanced": (
+        "Normal browsing, clicking, and typing run automatically. Asks before sending messages, "
+        "spending money, deleting, pressing Delete, pressing Enter in terminals or editors, or launching risky apps."
+    ),
+    "trusted": (
+        "Routine UI, editor, Delete key, and non-destructive terminal work run automatically. "
+        "Still asks before high-impact actions: sending messages, payments, deleting, destructive commands, "
+        "or launching shells and system tools."
+    ),
+    "unrestricted": (
+        "Skips all confirmation dialogs so OpenDive runs hands-free. "
+        "Esc, moving your mouse, step and time caps, and OS security boundaries still stay active."
+    ),
+}
+
+_PROMPT_GUIDANCE: dict[str, str] = {
+    "restricted": (
+        "Safety level is RESTRICTED: shells, terminals, scripts, non-web protocols, and system/admin tools are blocked "
+        "— do not attempt them. Every mouse, keyboard, and open action requires user confirmation."
+    ),
+    "balanced": (
+        "Safety level is BALANCED: set confirm=true on destructive/consequential actions (send, pay, delete, install). "
+        "Terminal/editor Enter, Delete key, messaging Enter, and non-plain launches also ask for confirmation."
+    ),
+    "trusted": (
+        "Safety level is TRUSTED: routine UI, editor, and non-destructive terminal actions run automatically. "
+        "Set confirm=true on high-impact actions (send messages/posts, pay/buy, delete/format/uninstall, system changes)."
+    ),
+    "unrestricted": (
+        "Safety level is UNRESTRICTED: confirmation dialogs are turned off. "
+        "Act carefully and use kind='ask' whenever the user's intent is ambiguous."
+    ),
+}
+
+
+@dataclass(frozen=True)
+class Decision:
+    """Result of evaluating one action against the active safety level."""
+
+    verdict: str  # "allow" | "confirm" | "block"
+    reason: str = ""
+
+    @property
+    def blocked(self) -> bool:
+        return self.verdict == "block"
+
+    @property
+    def needs_confirm(self) -> bool:
+        return self.verdict == "confirm"
+
+
+def normalize_level(value: str | None) -> str:
+    """Return a valid safety level name, defaulting to DEFAULT_LEVEL ('trusted')."""
+    raw = (value or "").strip().casefold()
+    return raw if raw in LEVELS else DEFAULT_LEVEL
+
+
+def prompt_guidance(level: str | None = None) -> str:
+    """Short safety-level summary included in the model prompt so it knows what is restricted."""
+    return _PROMPT_GUIDANCE[normalize_level(level)]
+
 
 COMMIT_WORDS = re.compile(
     r"\b(?:"
@@ -18,6 +97,24 @@ COMMIT_WORDS = re.compile(
     r"delet(?:e|es|ing)|remov(?:e|es|ing)|eras(?:e|ing)|empty(?:ing)?|wip(?:e|ing)|discard(?:s|ing)?|reset(?:s|ting)?|"
     r"(?:un)?install(?:s|ing)?|format(?:ting)?|shut(?:ting)?[ -]?down|restart(?:s|ing)?|reboot(?:ing)?"
     r")\b",
+    re.I,
+)
+# Destructive shell/database commands caught inside terminals even in Trusted mode.
+DESTRUCTIVE_TERMINAL = re.compile(
+    r"(?:"
+    r"\b(?:remove-item|clear-content|clear-recyclebin|format-volume|diskpart|bcdedit|vssadmin|"
+    r"stop-computer|restart-computer|shutdown)\b"
+    r"|"
+    r"(?:^|[;&|\r\n]\s*|\b(?:cmd|powershell|pwsh|bash|sh)\s+(?:/c|-c|-command)\s+[\"']?)"
+    r"(?:sudo\s+|&\s*)?"
+    r"(?:"
+    r"rm|del|erase|rmdir|rd|format|cipher|icacls|cacls|takeown|reboot|taskkill|stop-process|"
+    r"reg\s+delete|sc\s+delete|net\s+(?:user|localgroup)|"
+    r"(?:winget|choco|scoop|pip|npm|uv)\s+uninstall|"
+    r"git\s+(?:reset\s+--hard|push\s+[^\r\n]*(?:-f|--force)\b|clean\s+-[a-z]*f)|"
+    r"drop\s+(?:table|database|schema)|truncate\s+table"
+    r")\b"
+    r")",
     re.I,
 )
 # Enter sends the message in these programs and sites.
@@ -84,29 +181,46 @@ def _is_plain_argument(arg: str) -> bool:
     return arg.isalnum() or arg.casefold().startswith(("https://", "http://"))
 
 
-def check_launch(command: str) -> str:
-    """Return a confirmation reason unless this only opens a web page, a settings page or an ordinary app."""
+def evaluate_launch(command: str, *, level: str = DEFAULT_LEVEL) -> Decision:
+    """Evaluate an `open` target under the active safety level."""
+    lvl = normalize_level(level)
+    if lvl == "unrestricted":
+        return Decision("allow")
     text = command.strip()
     if not text:
-        return ""
+        return Decision("allow")
+    hard = "block" if lvl == "restricted" else "confirm"
     if text.startswith(("\\\\", "//")):
-        return "Launches a network share path."
+        return Decision(hard, "Launches a network share path.")
     try:
         scheme = urlsplit(text).scheme
     except ValueError:
-        return "Opens an address that cannot be read."
+        return Decision(hard, "Opens an address that cannot be read.")
     if scheme:
-        return "" if scheme.casefold() in {"http", "https", "ms-settings"} else f"Launches a non-web protocol ({scheme}:)."
+        if scheme.casefold() in {"http", "https", "ms-settings"}:
+            if lvl == "restricted":
+                return Decision("confirm", f"Opens {text[:120]}.")
+            return Decision("allow")
+        return Decision(hard, f"Launches a non-web protocol ({scheme}:).")
     try:
         argv = [_strip_quotes(t) for t in shlex.split(text, posix=False)]
     except ValueError:
         argv = text.split()
     program = argv[0]
     if _program_names(program) & DANGEROUS_APPS or PureWindowsPath(program).suffix.casefold() in DANGEROUS_EXTS:
-        return f"Launches a shell or system command ({program})."
+        return Decision(hard, f"Launches a shell or system command ({program}).")
     if not all(_is_plain_argument(arg) for arg in argv[1:]):
-        return f"Launches a program with extra options ({text[:200]})."
-    return ""
+        if lvl in {"restricted", "balanced"}:
+            return Decision("confirm", f"Launches a program with extra options ({text[:200]}).")
+        return Decision("allow")
+    if lvl == "restricted":
+        return Decision("confirm", f"Opens {program}.")
+    return Decision("allow")
+
+
+def check_launch(command: str, *, level: str = DEFAULT_LEVEL) -> str:
+    """Return a reason when a launch needs approval or is blocked, or '' when allowed."""
+    return evaluate_launch(command, level=level).reason
 
 
 def _keys(action: dict) -> set[str]:
@@ -152,54 +266,153 @@ def follow_launcher(action: dict, typed: str | None) -> str | None:
     return None
 
 
-def _check_launcher(typed: str) -> str:
+def follow_terminal(action: dict, typed: str | None) -> str | None:
+    """Track command text typed before pressing Enter in a terminal or editor."""
+    kind = action.get("kind")
+    if kind == "type":
+        if _submits(action):
+            return None
+        text = str(action.get("text") or "")
+        return text if action.get("clear_first") else (typed or "") + text
+    if kind == "key":
+        keys = _keys(action)
+        if _submits(action) or keys & {"esc", "escape"} or keys == {"ctrl", "c"}:
+            return None
+        if keys <= {"backspace", "bs"} and typed:
+            return typed[:-1]
+        return typed
+    if kind in {"wait", "scroll"}:
+        return typed
+    return None
+
+
+def _evaluate_launcher(typed: str, *, level: str = DEFAULT_LEVEL) -> Decision:
+    lvl = normalize_level(level)
+    if lvl == "unrestricted":
+        return Decision("allow")
     text = typed.strip()
+    hard = "block" if lvl == "restricted" else "confirm"
     if _UNREADABLE in text:
-        return "Runs a command from the Run box or Windows search."
+        return Decision(hard, "Runs a command from the Run box or Windows search.")
     if TERMINALS.search(text) or re.search(r"\bregistry\b", text, re.I):
-        return f"Launches a shell or system command ({text[:200]})."
-    return check_launch(text)
+        return Decision(hard, f"Launches a shell or system command ({text[:200]}).")
+    return evaluate_launch(text, level=lvl)
+
+
+def evaluate_action(
+    action: dict,
+    window_title: str = "",
+    process: str = "",
+    window_class: str = "",
+    *,
+    typed: str | None = None,
+    terminal_typed: str | None = None,
+    level: str = DEFAULT_LEVEL,
+) -> Decision:
+    """Evaluate a single action against the active safety level.
+
+    typed is what follow_launcher() has seen typed into the Run box or Windows search.
+    terminal_typed is what follow_terminal() has seen typed in the current terminal/editor.
+    """
+    lvl = normalize_level(level)
+    if lvl == "unrestricted":
+        return Decision("allow")
+
+    kind = action.get("kind", "")
+    label = str(action.get("label") or "")
+    keys = _keys(action) if kind == "key" else set()
+    submits = _submits(action)
+    place = command_place(window_title, process, window_class)
+
+    # 1. Hard blocks in Restricted mode take priority over confirmations.
+    if lvl == "restricted":
+        if kind == "open":
+            launch_dec = evaluate_launch(str(action.get("text") or ""), level=lvl)
+            if launch_dec.blocked:
+                return launch_dec
+        if kind == "key" and keys & _WIN_KEYS and "x" in keys:
+            return Decision("block", "Opens the Windows system menu.")
+        if submits:
+            if typed is not None:
+                text = str(action.get("text") or "") if kind == "type" else ""
+                launcher_dec = _evaluate_launcher(text if action.get("clear_first") else typed + text, level=lvl)
+                if launcher_dec.blocked:
+                    return launcher_dec
+            elif place in {"a terminal window", "a Windows dialog or the Run box"}:
+                return Decision("block", f"Commits input inside {place}.")
+        elif kind == "type" and place == "a terminal window":
+            return Decision("block", "Types inside a terminal window.")
+
+    # 2. Confirmation rules shared across restricted, balanced, and trusted.
+    if action.get("confirm"):
+        return Decision("confirm", f"Action requested confirmation: {label or kind}")
+
+    # Typing alone commits nothing, and opening, scrolling and waiting have no button to press.
+    if submits if kind == "type" else kind not in {"open", "scroll", "wait"}:
+        commits = {m.group().casefold() for m in COMMIT_WORDS.finditer(label)}
+        if commits and not (commits == {"submit"} and label.strip().casefold() in BENIGN_SEARCH):
+            return Decision("confirm", f"May send, publish, spend, install, or delete ({label}).")
+
+    if submits:
+        if typed is not None:
+            text = str(action.get("text") or "") if kind == "type" else ""
+            launcher_dec = _evaluate_launcher(text if action.get("clear_first") else typed + text, level=lvl)
+            if launcher_dec.verdict != "allow":
+                return launcher_dec
+        else:
+            if place == "a terminal window":
+                if lvl == "balanced":
+                    return Decision("confirm", f"Commits input inside {place}.")
+                if lvl == "trusted":
+                    text = str(action.get("text") or "") if kind == "type" else ""
+                    cmd = text if action.get("clear_first") else (terminal_typed or "") + text
+                    if DESTRUCTIVE_TERMINAL.search(cmd):
+                        return Decision("confirm", "Runs a destructive command inside a terminal window.")
+            elif place == "an editor that has a terminal":
+                if lvl == "balanced":
+                    return Decision("confirm", f"Commits input inside {place}.")
+                if lvl == "trusted":
+                    text = str(action.get("text") or "") if kind == "type" else ""
+                    cmd = text if action.get("clear_first") else (terminal_typed or "") + text
+                    if DESTRUCTIVE_TERMINAL.search(cmd):
+                        return Decision("confirm", "Runs a destructive command inside an editor terminal.")
+            elif place == "a Windows dialog or the Run box":
+                return Decision("confirm", f"Commits input inside {place}.")
+            elif process in SEARCH_PROCESSES and lvl == "balanced":
+                return Decision("confirm", "Commits input inside Windows search.")
+            if process in MESSAGING_PROCESSES or MESSAGING_TITLES.search(window_title):
+                return Decision("confirm", "May send a message.")
+
+    if kind == "key":
+        if keys & _WIN_KEYS and "x" in keys:
+            return Decision("confirm", "Opens the Windows system menu.")
+        if keys & {"delete", "del"} and lvl in {"restricted", "balanced"}:
+            return Decision("confirm", "Presses Delete on the current selection.")
+
+    if kind == "open":
+        return evaluate_launch(str(action.get("text") or ""), level=lvl)
+
+    # 3. Restricted mode confirms every remaining mutating action (only scroll and wait run freely).
+    if lvl == "restricted" and kind not in {"scroll", "wait"}:
+        return Decision("confirm", f"Restricted mode requires approval ({describe(action)}).")
+
+    return Decision("allow")
 
 
 def check_action(
-    action: dict, window_title: str = "", process: str = "", window_class: str = "", *, typed: str | None = None,
+    action: dict,
+    window_title: str = "",
+    process: str = "",
+    window_class: str = "",
+    *,
+    typed: str | None = None,
+    terminal_typed: str | None = None,
+    level: str = DEFAULT_LEVEL,
 ) -> str:
-    """Return a user-facing confirmation reason if risky, or '' if safe to run immediately.
-
-    typed is what follow_launcher() has seen typed into the Run box or Windows search.
-    """
-    kind = action.get("kind", "")
-    label = str(action.get("label") or "")
-    if action.get("confirm"):
-        return f"Action requested confirmation: {label or kind}"
-    # Typing alone commits nothing, and opening, scrolling and waiting have no button to press.
-    if _submits(action) if kind == "type" else kind not in {"open", "scroll", "wait"}:
-        commits = {m.group().casefold() for m in COMMIT_WORDS.finditer(label)}
-        if commits and not (commits == {"submit"} and label.strip().casefold() in BENIGN_SEARCH):
-            return f"May send, publish, spend, install, or delete ({label})."
-    if _submits(action):
-        if typed is not None:
-            text = str(action.get("text") or "") if kind == "type" else ""
-            reason = _check_launcher(text if action.get("clear_first") else typed + text)
-            if reason:
-                return reason
-        else:
-            place = command_place(window_title, process, window_class)
-            if not place and process in SEARCH_PROCESSES:
-                place = "Windows search"
-            if place:
-                return f"Commits input inside {place}."
-            if process in MESSAGING_PROCESSES or MESSAGING_TITLES.search(window_title):
-                return "May send a message."
-    if kind == "key":
-        keys = _keys(action)
-        if keys & _WIN_KEYS and "x" in keys:
-            return "Opens the Windows system menu."
-        if keys & {"delete", "del"}:
-            return "Presses Delete on the current selection."
-    if kind == "open":
-        return check_launch(str(action.get("text") or ""))
-    return ""
+    """Return a user-facing reason if risky or blocked, or '' if safe to run immediately."""
+    return evaluate_action(
+        action, window_title, process, window_class, typed=typed, terminal_typed=terminal_typed, level=level,
+    ).reason
 
 
 def _visible(text: str, limit: int = 600) -> str:
@@ -235,19 +448,67 @@ def describe_batch(actions: list[dict], window_title: str = "", process: str = "
     return "\n".join(([f"In: {where}"] if where.strip() else []) + lines)
 
 
-def batch_reasons(
-    actions: list[dict], window_title: str = "", process: str = "", window_class: str = "", *, typed: str | None = None,
-) -> list[str]:
-    """One entry per action: why it needs approval, or ''."""
-    reasons = []
+def batch_decisions(
+    actions: list[dict],
+    window_title: str = "",
+    process: str = "",
+    window_class: str = "",
+    *,
+    typed: str | None = None,
+    terminal_typed: str | None = None,
+    level: str = DEFAULT_LEVEL,
+) -> list[Decision]:
+    """One Decision per action in the batch."""
+    decisions: list[Decision] = []
     for action in actions:
-        reasons.append(check_action(action, window_title, process, window_class, typed=typed))
+        decisions.append(
+            evaluate_action(
+                action, window_title, process, window_class, typed=typed, terminal_typed=terminal_typed, level=level,
+            )
+        )
         typed = follow_launcher(action, typed)
-    return reasons
+        terminal_typed = follow_terminal(action, terminal_typed)
+    return decisions
+
+
+def batch_reasons(
+    actions: list[dict],
+    window_title: str = "",
+    process: str = "",
+    window_class: str = "",
+    *,
+    typed: str | None = None,
+    terminal_typed: str | None = None,
+    level: str = DEFAULT_LEVEL,
+) -> list[str]:
+    """One entry per action: why it needs approval or is blocked, or ''."""
+    return [
+        d.reason
+        for d in batch_decisions(
+            actions, window_title, process, window_class, typed=typed, terminal_typed=terminal_typed, level=level,
+        )
+    ]
 
 
 def check_batch(
-    actions: list[dict], window_title: str = "", process: str = "", window_class: str = "", *, typed: str | None = None,
+    actions: list[dict],
+    window_title: str = "",
+    process: str = "",
+    window_class: str = "",
+    *,
+    typed: str | None = None,
+    terminal_typed: str | None = None,
+    level: str = DEFAULT_LEVEL,
 ) -> str:
     """Every distinct reason in the batch, one per line, or '' when nothing needs approval."""
-    return "\n".join(dict.fromkeys(filter(None, batch_reasons(actions, window_title, process, window_class, typed=typed))))
+    return "\n".join(
+        dict.fromkeys(
+            filter(
+                None,
+                batch_reasons(
+                    actions, window_title, process, window_class,
+                    typed=typed, terminal_typed=terminal_typed, level=level,
+                ),
+            )
+        )
+    )

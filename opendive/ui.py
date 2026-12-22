@@ -10,12 +10,14 @@ from PyQt6.QtGui import (
 )
 from PyQt6.QtWidgets import QApplication, QFrame, QLineEdit, QMenu, QTextEdit, QWidget
 
+from . import safety
 from .lava import animation_enabled, paint_orb, tint
 from .settings import SettingsDialog as SettingsDialog
 from .style import TOKENS, IconButton, icon, theme_qss
 from .win32_input import _is_windows_gui, exclude_from_capture, focus_hwnd
 
 BANNER_TEXT = "OpenDive is using your computer  ·  Move mouse or Esc to stop"
+UNRESTRICTED_BANNER_TEXT = "OpenDive is using your computer (Unrestricted)  ·  Move mouse or Esc to stop"
 
 
 def _ease_out(x: float) -> float:
@@ -43,6 +45,7 @@ class FloatingOrb(QWidget):
     hands_free_toggled = pyqtSignal(bool)
     muted_changed = pyqtSignal(bool)
     dark_mode_toggled = pyqtSignal(bool)
+    safety_level_requested = pyqtSignal(str)
     login_requested = pyqtSignal()
     logout_requested = pyqtSignal()
     quit_requested = pyqtSignal()
@@ -61,10 +64,12 @@ class FloatingOrb(QWidget):
     BUBBLE_RECT = QRectF(W_CLOSED / 2 - PILL_MIN_W / 2, ORB_Y + ORB_R - PILL_TUCK, PILL_MIN_W, PILL_H)
     PLAY_BTN_CENTER = QPointF(BUBBLE_RECT.right() - 3 - BEAD_R, BUBBLE_RECT.center().y())
 
-    def __init__(self, *, account_label=lambda: None, dark: bool = False) -> None:
+    def __init__(self, *, account_label=lambda: None, dark: bool = False,
+                 safety_level: str = safety.DEFAULT_LEVEL) -> None:
         super().__init__()
         self._account_label = account_label
         self.state, self.hands_free, self.muted, self.dark = self.IDLE, False, False, bool(dark)
+        self.safety_level = safety.normalize_level(safety_level)
         self._status_text = ""
         self._chat_open = self._dragging = self._hold_active = False
         self._attention = self._done = False
@@ -96,7 +101,11 @@ class FloatingOrb(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setMouseTracking(True)
-        self.setToolTip("Click to type · Hold to talk · Right-click for options")
+        self.setToolTip(
+            "Unrestricted mode (no confirmations) · Click to type · Hold to talk · Right-click for options"
+            if self.safety_level == "unrestricted"
+            else "Click to type · Hold to talk · Right-click for options"
+        )
         self.setWindowTitle("OpenDive")
 
         self._input = QLineEdit(self, placeholderText="Ask OpenDive…")
@@ -193,16 +202,19 @@ class FloatingOrb(QWidget):
             return {"lead": "check" if self._done and self._status_text else None,
                     "text": self._status_text or "Speaking", "dots": True, "bead": bead}
         if self._status_text:
-            return {"lead": "check" if self._done else None, "text": self._status_text, "bead": bead}
+            lead = "check" if self._done else ("unrestricted" if self.safety_level == "unrestricted" else None)
+            return {"lead": lead, "text": self._status_text, "bead": bead}
         if self.muted:
             return {"lead": "mute", "text": "Muted", "dim": True, "bead": bead}
         if hover == "orb":
             return {"text": "Click · Hold to talk", "bead": bead}
         if self.hands_free:
             return {"lead": "bars", "text": "Listening", "bead": bead}
+        if self.safety_level == "unrestricted":
+            return {"lead": "unrestricted", "text": "Unrestricted", "bead": bead}
         return {"text": "OpenDive", "bead": bead}
 
-    _LEAD_W = {"bars": 14., "spinner": 11., "amber": 7., "mute": 13., "check": 18.}
+    _LEAD_W = {"bars": 14., "spinner": 11., "amber": 7., "unrestricted": 7., "mute": 13., "check": 18.}
 
     def _pill_layout(self, spec: dict, bead: bool) -> tuple[float, float]:
         """Return (room for everything but the text, natural text width)."""
@@ -329,6 +341,15 @@ class FloatingOrb(QWidget):
     def set_attention(self, on: bool) -> None:
         """Glow amber while OpenDive waits for you to approve something."""
         self._attention = bool(on)
+        self._refit()
+
+    def set_safety_level(self, level: str) -> None:
+        """Update the displayed safety level (shows a warning indicator in Unrestricted mode)."""
+        self.safety_level = safety.normalize_level(level)
+        if self.safety_level == "unrestricted":
+            self.setToolTip("Unrestricted mode (no confirmations) · Click to type · Hold to talk · Right-click for options")
+        else:
+            self.setToolTip("Click to type · Hold to talk · Right-click for options")
         self._refit()
 
     def flash_done(self, ok: bool) -> None:
@@ -519,6 +540,16 @@ class FloatingOrb(QWidget):
         dm.setCheckable(True)
         dm.setChecked(self.dark)
         dm.toggled.connect(self.dark_mode_toggled.emit)
+        safety_menu = menu.addMenu(f"Safety: {safety.LEVEL_LABELS[self.safety_level]}")
+        safety_menu.setStyleSheet(theme_qss(self.dark))
+        for lvl in safety.LEVELS:
+            label = safety.LEVEL_LABELS[lvl]
+            if lvl == "unrestricted" and self.safety_level != "unrestricted":
+                label += "…"
+            act = safety_menu.addAction(label)
+            act.setCheckable(True)
+            act.setChecked(lvl == self.safety_level)
+            act.triggered.connect(lambda _=False, name=lvl: self.safety_level_requested.emit(name))
         menu.addSeparator()
         email = self._account_label()
         if email:
@@ -609,6 +640,11 @@ class FloatingOrb(QWidget):
             p.setBrush(tint(167, 129, 250, 46))
             p.drawEllipse(c, r + 4, r + 4)
             p.setBrush(Qt.BrushStyle.NoBrush)
+        if self.safety_level == "unrestricted" and not self._attention and not self.muted:
+            ring_col = QColor(TOKENS[self.dark]["danger"])
+            ring_col.setAlpha(190)
+            p.setPen(QPen(ring_col, 2.0))
+            p.drawEllipse(c, r + 2.5, r + 2.5)
         halo = QColor(245, 158, 11) if self._attention else light if self.state == self.SPEAKING else None
         if self._attention:
             glow = QRadialGradient(c, r + 16)
@@ -721,6 +757,18 @@ class FloatingOrb(QWidget):
                 p.setBrush(Qt.BrushStyle.NoBrush)
                 p.setPen(QPen(QColor(245, 158, 11, round(150 * (1 - ph))), 1.5))
                 p.drawEllipse(QPointF(x + 3.5, cy), 3.5 + 4 * ph, 3.5 + 4 * ph)
+                p.setPen(Qt.PenStyle.NoPen)
+        elif lead == "unrestricted":
+            danger = QColor(TOKENS[self.dark]["danger"])
+            p.setBrush(danger)
+            p.drawEllipse(QPointF(x + 3.5, cy), 3.5, 3.5)
+            if live:
+                ph = _phase(now, 2.0)
+                ring = QColor(danger)
+                ring.setAlpha(round(140 * (1 - ph)))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.setPen(QPen(ring, 1.5))
+                p.drawEllipse(QPointF(x + 3.5, cy), 3.5 + 3.5 * ph, 3.5 + 3.5 * ph)
                 p.setPen(Qt.PenStyle.NoPen)
         elif lead == "mute":
             icon("mute", pal["muted"].name(), 13).paint(p, round(x), round(cy - 6.5), 13, 13)
@@ -966,9 +1014,10 @@ class ReplyCard(QWidget):
 
 
 class _AuraWindow(_OverlayWindow):
-    def __init__(self, screen) -> None:
+    def __init__(self, screen, *, unrestricted: bool = False) -> None:
         super().__init__(screen)
         self._sec = 0.0
+        self._unrestricted = bool(unrestricted)
 
     def paintEvent(self, _event) -> None:  # type: ignore[override]
         p, b = QPainter(self), QRectF(self.rect())
@@ -989,17 +1038,22 @@ class _AuraWindow(_OverlayWindow):
                 col.setAlpha(round(alpha * op * (1.0 + 0.7 * pulse)))
                 grad.setColorAt(pos, col)
             p.fillRect(rect, grad)
+        banner = UNRESTRICTED_BANNER_TEXT if self._unrestricted else BANNER_TEXT
         p.setFont(QFont("Segoe UI", 9, QFont.Weight.DemiBold))
-        bw = min(b.width() - 24, QFontMetricsF(p.font()).horizontalAdvance(BANNER_TEXT) + 28)
+        bw = min(b.width() - 24, QFontMetricsF(p.font()).horizontalAdvance(banner) + 28)
         chip = QRectF(b.center().x() - bw / 2, b.height() - 64, bw, 34)
         fill = QLinearGradient(chip.topLeft(), chip.topRight())
-        fill.setColorAt(0, QColor("#272337"))
-        fill.setColorAt(1, tint(71, 53, 113))
+        if self._unrestricted:
+            fill.setColorAt(0, QColor("#4a1d28"))
+            fill.setColorAt(1, QColor("#7c2d3e"))
+        else:
+            fill.setColorAt(0, QColor("#272337"))
+            fill.setColorAt(1, tint(71, 53, 113))
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(fill)
         p.drawRoundedRect(chip, 17, 17)
         p.setPen(QColor("#ffffff"))
-        p.drawText(chip, int(Qt.AlignmentFlag.AlignCenter), BANNER_TEXT)
+        p.drawText(chip, int(Qt.AlignmentFlag.AlignCenter), banner)
 
 
 class ComputerUseOverlay(QObject):
@@ -1007,6 +1061,7 @@ class ComputerUseOverlay(QObject):
         super().__init__()
         self._app = app
         self._active = False
+        self._unrestricted = False
         self._windows: list[_AuraWindow] = []
         self._clock = QElapsedTimer()
         self._timer = QTimer(self, interval=33, timeout=self._tick)
@@ -1022,11 +1077,17 @@ class ComputerUseOverlay(QObject):
             w.dispose()
         self._windows = []
         for s in self._app.screens():
-            w = _AuraWindow(s)
+            w = _AuraWindow(s, unrestricted=self._unrestricted)
             if self._active:
                 w.show()
                 w.raise_()
             self._windows.append(w)
+
+    def set_unrestricted(self, unrestricted: bool) -> None:
+        self._unrestricted = bool(unrestricted)
+        for w in self._windows:
+            w._unrestricted = self._unrestricted
+            w.update()
 
     def set_active(self, active: bool) -> None:
         self._active = bool(active)

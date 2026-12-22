@@ -13,7 +13,7 @@ from PyQt6.QtWidgets import (
     QPushButton, QStackedWidget, QVBoxLayout, QWidget,
 )
 
-from . import DEFAULT_MODEL, env
+from . import DEFAULT_MODEL, env, safety
 from .client import (
     CLAUDE_MODELS, GEMINI_MODELS, GROK_MODELS, LOCAL_PRESETS,
     discover_local_models, find_claude_cli, is_local_base_url, validate_base_url,
@@ -22,7 +22,7 @@ from .lava import ORB_COLORS, tint
 from .style import TOKENS, theme_qss
 from .win32_input import apply_window_theme
 
-SECTIONS = ("Provider", "Appearance", "Voice")
+SECTIONS = ("Provider", "Appearance", "Voice", "Safety")
 PROVIDER_TABS: tuple[tuple[str, str], ...] = (
     ("chatgpt", "ChatGPT"),
     ("claude", "Claude"),
@@ -69,18 +69,23 @@ class SettingsDialog(QDialog):
     speak_replies_toggled = pyqtSignal(bool)
     listen_on_start_toggled = pyqtSignal(bool)
     barge_in_toggled = pyqtSignal(bool)
+    safety_level_changed = pyqtSignal(str, bool)  # level, session_only
     _local_models_ready = pyqtSignal(object, str)
 
     def __init__(
         self, *, email: str | None, model: str, provider_summary: str = "", active_provider: str = "chatgpt",
         dark: bool = False, orb_color: str = "purple", speak_replies: bool = False, listen_on_start: bool = False,
-        barge_in: bool = False, parent: QWidget | None = None,
+        barge_in: bool = False, safety_level: str = safety.DEFAULT_LEVEL, safety_session_only: bool = False,
+        parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._dark = bool(dark)
         self._login_pending = False
         self._detecting_local = False
         self._active_provider = "claude" if active_provider == "claude_cli" else active_provider
+        self._safety_level = safety.normalize_level(safety_level)
+        self._safety_session_only = bool(safety_session_only) if self._safety_level == "unrestricted" else False
+        self._pending_unrestricted = False
         self.setWindowTitle("OpenDive settings")
         self.setFixedWidth(560)
         self._local_models_ready.connect(self._on_local_models_ready)
@@ -99,7 +104,7 @@ class SettingsDialog(QDialog):
         self._nav = QButtonGroup(self)
         self._pages = QStackedWidget()
         for i, (name, page) in enumerate(zip(SECTIONS, (self._provider_page(model), self._appearance_page(),
-                                                         self._voice_page()))):
+                                                         self._voice_page(), self._safety_page()))):
             tab = _btn(name, "Tab")
             tab.setCheckable(True)
             self._nav.addButton(tab, i)
@@ -123,6 +128,7 @@ class SettingsDialog(QDialog):
         self._speak.setChecked(bool(speak_replies))
         self._listen.setChecked(bool(listen_on_start))
         self._barge.setChecked(bool(barge_in))
+        self._sync_safety_ui()
         self._apply_theme()
         self.show_section(0)
 
@@ -475,6 +481,146 @@ class SettingsDialog(QDialog):
         col.addStretch()
         return page
 
+    def _safety_page(self) -> QWidget:
+        page = QWidget()
+        col = QVBoxLayout(page)
+        col.setContentsMargins(0, 0, 0, 0)
+        col.setSpacing(12)
+
+        card, card_col = _card(
+            "Safety level",
+            "Choose how much freedom OpenDive has before asking for your confirmation.",
+        )
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        self._safety_group = QButtonGroup(self)
+        self._safety_btns: dict[str, QPushButton] = {}
+        for i, lvl in enumerate(safety.LEVELS):
+            btn = _btn(safety.LEVEL_LABELS[lvl], "Tab")
+            btn.setCheckable(True)
+            self._safety_group.addButton(btn, i)
+            self._safety_btns[lvl] = btn
+            btn.clicked.connect(lambda _=False, name=lvl: self._on_safety_clicked(name))
+            row.addWidget(btn)
+        row.addStretch()
+        card_col.addLayout(row)
+
+        self._safety_desc = QLabel("", objectName="MutedText")
+        self._safety_desc.setTextFormat(Qt.TextFormat.PlainText)
+        self._safety_desc.setWordWrap(True)
+        card_col.addWidget(self._safety_desc)
+
+        self._unrestricted_box = QFrame(objectName="WarnCard")
+        ucol = QVBoxLayout(self._unrestricted_box)
+        ucol.setContentsMargins(12, 12, 12, 12)
+        ucol.setSpacing(8)
+        self._unrestricted_warn = QLabel("", objectName="WarnText")
+        self._unrestricted_warn.setTextFormat(Qt.TextFormat.PlainText)
+        self._unrestricted_warn.setWordWrap(True)
+        ucol.addWidget(self._unrestricted_warn)
+
+        self._session_only_cb = QCheckBox("Reset to Trusted when OpenDive restarts (this session only)")
+        self._session_only_cb.toggled.connect(self._on_session_only_toggled)
+        ucol.addWidget(self._session_only_cb)
+
+        self._unrestricted_actions = QWidget()
+        arow = QHBoxLayout(self._unrestricted_actions)
+        arow.setContentsMargins(0, 4, 0, 0)
+        arow.setSpacing(8)
+        arow.addStretch()
+        self._unrestricted_cancel = _btn("Cancel")
+        self._unrestricted_cancel.clicked.connect(self._cancel_unrestricted)
+        self._unrestricted_confirm = _btn("Enable Unrestricted", "DangerBtn")
+        self._unrestricted_confirm.clicked.connect(self._confirm_unrestricted)
+        arow.addWidget(self._unrestricted_cancel)
+        arow.addWidget(self._unrestricted_confirm)
+        ucol.addWidget(self._unrestricted_actions)
+        self._unrestricted_box.hide()
+        card_col.addWidget(self._unrestricted_box)
+        col.addWidget(card)
+
+        always, always_col = _card("Always protected")
+        guard_text = QLabel(
+            "Esc and moving your mouse always stop OpenDive immediately. "
+            "Step limits, time budgets, Windows administrator boundaries, and shell-injection guards stay active at every level.",
+            objectName="MutedText",
+        )
+        guard_text.setTextFormat(Qt.TextFormat.PlainText)
+        guard_text.setWordWrap(True)
+        always_col.addWidget(guard_text)
+        col.addWidget(always)
+        col.addStretch()
+        return page
+
+    def _sync_safety_ui(self) -> None:
+        shown = "unrestricted" if self._pending_unrestricted else self._safety_level
+        self._safety_btns[shown].setChecked(True)
+        self._safety_desc.setText(safety.LEVEL_DESCRIPTIONS[shown])
+        if self._pending_unrestricted:
+            self._unrestricted_warn.setText(
+                "Unrestricted mode turns off all confirmation dialogs. OpenDive can send messages, "
+                "delete files, and run commands automatically. Press Esc or move your mouse at any time to stop."
+            )
+            self._session_only_cb.blockSignals(True)
+            self._session_only_cb.setChecked(True)
+            self._session_only_cb.blockSignals(False)
+            self._unrestricted_actions.show()
+            self._unrestricted_box.show()
+        elif self._safety_level == "unrestricted":
+            self._unrestricted_warn.setText(
+                "Unrestricted mode is active — confirmation dialogs are turned off."
+            )
+            self._session_only_cb.blockSignals(True)
+            self._session_only_cb.setChecked(self._safety_session_only)
+            self._session_only_cb.blockSignals(False)
+            self._unrestricted_actions.hide()
+            self._unrestricted_box.show()
+        else:
+            self._unrestricted_box.hide()
+
+    def _on_safety_clicked(self, name: str) -> None:
+        lvl = safety.normalize_level(name)
+        if lvl == "unrestricted":
+            if self._safety_level == "unrestricted":
+                self._pending_unrestricted = False
+                self._sync_safety_ui()
+                return
+            self._pending_unrestricted = True
+            self._sync_safety_ui()
+            return
+        self._pending_unrestricted = False
+        self._safety_level = lvl
+        self._safety_session_only = False
+        self._sync_safety_ui()
+        self.safety_level_changed.emit(lvl, False)
+
+    def _cancel_unrestricted(self) -> None:
+        self._pending_unrestricted = False
+        self._sync_safety_ui()
+
+    def _confirm_unrestricted(self) -> None:
+        self._pending_unrestricted = False
+        self._safety_level = "unrestricted"
+        self._safety_session_only = self._session_only_cb.isChecked()
+        self._sync_safety_ui()
+        self.safety_level_changed.emit("unrestricted", self._safety_session_only)
+
+    def _on_session_only_toggled(self, checked: bool) -> None:
+        if self._safety_level == "unrestricted" and not self._pending_unrestricted:
+            self._safety_session_only = bool(checked)
+            self.safety_level_changed.emit("unrestricted", self._safety_session_only)
+
+    def set_safety_level(self, level: str, *, session_only: bool = False) -> None:
+        self._pending_unrestricted = False
+        self._safety_level = safety.normalize_level(level)
+        self._safety_session_only = bool(session_only) if self._safety_level == "unrestricted" else False
+        self._sync_safety_ui()
+
+    def prompt_unrestricted(self) -> None:
+        self.show_section(SECTIONS.index("Safety"))
+        if self._safety_level != "unrestricted":
+            self._on_safety_clicked("unrestricted")
+
     # ----- state ------------------------------------------------------------------------------
 
     def show_section(self, index: int) -> None:
@@ -491,12 +637,18 @@ class SettingsDialog(QDialog):
             f"QPushButton#Swatch[color=\"{n}\"] {{ background: {tint(142, 76, 240, name=n).name()}; }}"
             for n in ORB_COLORS
         )
+        warn_bg = "rgba(243,145,159,0.12)" if self._dark else "rgba(187,59,82,0.08)"
+        danger_ink = "#181818" if self._dark else "#ffffff"
         self.setStyleSheet(theme_qss(self._dark) + f"""
             QPushButton#Tab {{ background: transparent; color: {t["muted"]}; padding: 6px 14px; border-radius: 15px; }}
             QPushButton#Tab:hover {{ background: {t["hover"]}; }}
             QPushButton#Tab:checked {{ background: {t["selected"]}; color: {t["ink"]}; }}
             QPushButton#Swatch {{ color: transparent; border-radius: 17px; padding: 0; border: 2px solid transparent; }}
             QPushButton#Swatch:checked {{ border: 3px solid {t["ink"]}; }}
+            QFrame#WarnCard {{ background: {warn_bg}; border: 1px solid {t["danger"]}; border-radius: 10px; }}
+            QLabel#WarnText {{ color: {t["danger"]}; font-size: 13px; font-weight: 500; }}
+            QPushButton#DangerBtn {{ background: {t["danger"]}; color: {danger_ink}; font-weight: 600; }}
+            QPushButton#DangerBtn:hover {{ background: {t["danger"]}; }}
             QCheckBox {{ spacing: 8px; padding: 3px 0; }}
             QComboBox {{ background: {t["raised"]}; border: 1px solid {t["line"]}; border-radius: 10px;
                 padding: 6px 10px; color: {t["ink"]}; }}
