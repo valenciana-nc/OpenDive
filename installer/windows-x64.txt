@@ -17,7 +17,7 @@ mss==10.2.0
 numpy==2.5.5
 onnxruntime==1.32.0
 packaging==26.4
-pillow==12.3.0
+pillow==13.0.0
 platformdirs==4.16.0
 protobuf==7.37.0
 pycparser==3.12
