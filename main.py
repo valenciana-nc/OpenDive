@@ -11,7 +11,7 @@ import threading
 import time
 from dataclasses import asdict
 
-from opendive import DEFAULT_MODEL, ROOT, auth, env, env_bool, env_float, env_int, save_env, user_data_dir
+from opendive import DEFAULT_MODEL, ROOT, auth, env, env_bool, env_float, env_int, hotkeys, save_env, user_data_dir
 from opendive.agent import SkydiveAgent
 from opendive.capture import ScreenCapture
 from opendive.client import CodexClient
@@ -68,8 +68,7 @@ def _run_cli(goal: str, *, model: str | None, base_url: str | None = None, live_
             app.setQuitOnLastWindowClosed(False)
             pill = StatusPill()
             pill.move(20, 20)
-            listener = keyboard.Listener(on_press=lambda key: abort.set() if key == keyboard.Key.esc else None)
-            listener.start()
+            listener = hotkeys.listen(lambda key: abort.set() if key == keyboard.Key.esc else None)
         return _approval_box(reason, summary, abort)
 
     def on_event(kind, value):
@@ -443,7 +442,6 @@ def _run_desktop(model: str | None, *, base_url: str | None = None, live_window:
         def _setup_hotkeys(self) -> None:
             self._listener = None
             try:
-                from pynput import keyboard
                 hotkey = {p.strip().lower() for p in env("OPENDIVE_HOTKEY", "ctrl+shift+space").split("+") if p.strip()}
                 pressed: set[str] = set()
                 hotkey_armed = True
@@ -488,8 +486,7 @@ def _run_desktop(model: str | None, *, base_url: str | None = None, live_window:
                         if hotkey and not (hotkey <= pressed):
                             hotkey_armed = True
 
-                self._listener = keyboard.Listener(on_press=on_press, on_release=on_release)
-                self._listener.start()
+                self._listener = hotkeys.listen(on_press, on_release)
             except Exception as exc:
                 log.warning("Global hotkeys unavailable: %s", exc)
 

@@ -3,11 +3,12 @@ from __future__ import annotations
 
 import os
 import sys
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 
-from opendive import safety, win32_input
+from opendive import hotkeys, safety, win32_input
 from opendive.agent import SkydiveAgent
 from opendive.client import CancelledError
 from tests.test_opendive import _FakeCapture, _FakeDriver
@@ -181,3 +182,32 @@ def test_05_moving_the_mouse_before_control_starts_is_fine():
     driver = _FakeDriver()
     driver.moved = True
     assert make_agent({"kind": "answer", "say": "4", "actions": []}, driver=driver).run("2+2?").ok
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="needs Windows")
+def test_06_every_event_opendive_sends_is_marked(monkeypatch):
+    sent = []
+    monkeypatch.setattr(win32_input, "_send", lambda *events: sent.extend(events))
+    win32_input.press_keys(["esc"])
+    win32_input.type_text("a\n")
+    win32_input.click(5, 5)
+    marks = {e.union.ki.dwExtraInfo if e.type == 1 else e.union.mi.dwExtraInfo for e in sent}
+    assert len(sent) >= 9 and marks == {win32_input.INPUT_TAG}
+
+
+def test_06_listener_ignores_own_keys_but_not_the_users(monkeypatch):
+    options = {}
+    monkeypatch.setattr("pynput.keyboard.Listener", lambda **kw: options.update(kw) or MagicMock())
+    hotkeys.listen(lambda key: None)
+    passes = options["win32_event_filter"]
+    assert passes(0, SimpleNamespace(dwExtraInfo=win32_input.INPUT_TAG)) is False
+    assert passes(0, SimpleNamespace(dwExtraInfo=None)) and passes(0, SimpleNamespace(dwExtraInfo=7))
+
+
+def test_06_the_users_escape_still_stops_a_task(desktop):
+    from pynput import keyboard
+
+    desktop.c._busy = True
+    desktop.keys["press"](keyboard.Key.esc)
+    assert desktop.c._abort.is_set()
+    desktop.c._busy = False

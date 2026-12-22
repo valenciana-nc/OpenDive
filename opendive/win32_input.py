@@ -33,6 +33,10 @@ _GWL_EXSTYLE = -20
 _WS_EX_TOOLWINDOW = 0x00000080
 _DWMWA_CLOAKED = 14
 
+# Marks every event OpenDive sends, so its keyboard listener can tell them from the user's own input.
+# Injected events in general must still count: on-screen keyboards and voice access use them too.
+INPUT_TAG = 0x4F70656E
+
 _SHELL_META = frozenset("&|<>^`\r\n")
 _WEB_SCHEMES = frozenset({"http", "https"})
 
@@ -202,11 +206,16 @@ def _abs_coords(x: int, y: int) -> tuple[int, int]:
 
 
 def _mouse_event(flags: int, x: int = 0, y: int = 0, data: int = 0) -> _INPUT:
-    return _INPUT(_INPUT_MOUSE, _INPUT_UNION(mi=_MOUSEINPUT(x, y, data & 0xFFFFFFFF, flags, 0, 0)))
+    return _INPUT(_INPUT_MOUSE, _INPUT_UNION(mi=_MOUSEINPUT(x, y, data & 0xFFFFFFFF, flags, 0, INPUT_TAG)))
 
 
 def _key_event(vk: int = 0, scan: int = 0, flags: int = 0) -> _INPUT:
-    return _INPUT(_INPUT_KEYBOARD, _INPUT_UNION(ki=_KEYBDINPUT(vk, scan, flags, 0, 0)))
+    return _INPUT(_INPUT_KEYBOARD, _INPUT_UNION(ki=_KEYBDINPUT(vk, scan, flags, 0, INPUT_TAG)))
+
+
+def is_own_input(data: object) -> bool:
+    """Whether a low-level hook event (KBDLLHOOKSTRUCT) was sent by OpenDive."""
+    return getattr(data, "dwExtraInfo", None) == INPUT_TAG
 
 
 def cursor_pos() -> tuple[int, int]:
