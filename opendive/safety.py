@@ -7,9 +7,26 @@ from pathlib import PureWindowsPath
 from urllib.parse import urlsplit
 
 COMMIT_WORDS = re.compile(
-    r"\b(send|submit|purchase|buy|pay|delete|remove|erase|uninstall|publish|transfer|shutdown|install|format)\b",
+    r"\b(?:"
+    # Messages and posts
+    r"send(?:s|ing)?|submit(?:s|ting)?|(?:re)?post(?:s|ing)?|publish(?:es|ing)?|tweet(?:s|ing)?|shar(?:e|es|ing)|reply(?:ing)?|"
+    # Money and agreements
+    r"purchas(?:e|es|ing)|buy(?:s|ing)?|pay(?:s|ing|ments?)?|(?:re)?order(?:s|ing)?|check(?:ing)?[ -]?out|donat(?:e|ing|ion)|"
+    r"(?:un)?subscrib(?:e|ing)|transfer(?:s|ring)?|withdraw(?:s|ing|al)?|wir(?:e|ing)|accept(?:s|ing)?|agree(?:ing)?|"
+    r"approv(?:e|ing)|authori[sz](?:e|ing)|confirm(?:s|ing)?|sign(?:ing)?(?![ -](?:in|up|out|on)\b)|"
+    # Data and system
+    r"delet(?:e|es|ing)|remov(?:e|es|ing)|eras(?:e|ing)|empty(?:ing)?|wip(?:e|ing)|discard(?:s|ing)?|reset(?:s|ting)?|"
+    r"(?:un)?install(?:s|ing)?|format(?:ting)?|shut(?:ting)?[ -]?down|restart(?:s|ing)?|reboot(?:ing)?"
+    r")\b",
     re.I,
 )
+# Enter sends the message in these programs and sites.
+MESSAGING_PROCESSES = frozenset({
+    "slack.exe", "discord.exe", "ms-teams.exe", "teams.exe", "whatsapp.exe", "whatsapp.root.exe", "telegram.exe",
+    "signal.exe", "zoom.exe", "skype.exe", "messenger.exe", "outlook.exe", "olk.exe", "thunderbird.exe",
+})
+MESSAGING_TITLES = re.compile(
+    r"\b(slack|discord|whatsapp|messenger|telegram|microsoft teams|google chat|gmail|outlook|linkedin|instagram)\b", re.I)
 TERMINALS = re.compile(r"\b(powershell|pwsh|terminal|cmd|cmd\.exe|command prompt|bash|wsl)\b", re.I)
 TERMINAL_PROCESSES = frozenset({
     "windowsterminal.exe", "openconsole.exe", "conhost.exe", "cmd.exe", "powershell.exe", "powershell_ise.exe", "pwsh.exe",
@@ -155,10 +172,11 @@ def check_action(
     label = str(action.get("label") or "")
     if action.get("confirm"):
         return f"Action requested confirmation: {label or kind}"
-    if kind != "type":
+    # Typing alone commits nothing, and opening, scrolling and waiting have no button to press.
+    if _submits(action) if kind == "type" else kind not in {"open", "scroll", "wait"}:
         commits = {m.group().casefold() for m in COMMIT_WORDS.finditer(label)}
         if commits and not (commits == {"submit"} and label.strip().casefold() in BENIGN_SEARCH):
-            return f"May send, publish, spend, install, or delete ({label or kind})."
+            return f"May send, publish, spend, install, or delete ({label})."
     if _submits(action):
         if typed is not None:
             text = str(action.get("text") or "") if kind == "type" else ""
@@ -171,6 +189,8 @@ def check_action(
                 place = "Windows search"
             if place:
                 return f"Commits input inside {place}."
+            if process in MESSAGING_PROCESSES or MESSAGING_TITLES.search(window_title):
+                return "May send a message."
     if kind == "key":
         keys = _keys(action)
         if keys & _WIN_KEYS and "x" in keys:

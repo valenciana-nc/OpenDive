@@ -204,6 +204,9 @@ class SkydiveAgent:
                     continue
                 stalled = 0
 
+                for a in actions:
+                    if say and not str(a.get("label") or "").strip():
+                        a["label"] = say  # the policy reads labels, so an unlabelled step borrows the caption
                 # Judge the window that is in front now; it may have changed while the model was thinking.
                 reason = safety.check_batch(actions, *self._window(self.driver.foreground_hwnd()), typed=launcher)
                 if reason:

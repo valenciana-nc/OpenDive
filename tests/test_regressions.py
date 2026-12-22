@@ -81,3 +81,35 @@ def test_02_run_box_text_is_followed_across_model_turns():
 def test_02_process_name_reads_the_real_program():
     assert win32_input.process_name(os.getpid()).startswith("python")
     assert win32_input.process_name(0) == ""
+
+
+@pytest.mark.parametrize("label", [
+    "Send", "Place order", "Confirm order", "Post", "Tweet", "Share", "Checkout", "Complete payment", "Accept",
+    "Empty Recycle Bin", "Shut down", "Restart", "Reply", "Sign", "Unsubscribe", "Clicking Send", "Deleting file",
+])
+def test_03_buttons_that_commit_need_approval(label):
+    assert safety.check_action({"kind": "click", "label": label})
+
+
+@pytest.mark.parametrize("action", [
+    {"kind": "click", "label": "Sign in"}, {"kind": "click", "label": "Submit search"}, {"kind": "click", "label": "Next tab"},
+    {"kind": "wait", "label": "Waiting for the payment page"}, {"kind": "open", "text": "https://x.com", "label": "Open post"},
+    {"kind": "type", "text": "hello", "label": "Reply text"},
+])
+def test_03_harmless_steps_do_not_ask(action):
+    assert safety.check_action(action, "Notepad", "notepad.exe") == ""
+
+
+def test_03_enter_that_sends_a_message_needs_approval():
+    text = {"kind": "type", "text": "see you\n"}
+    assert safety.check_action(text, "general", "slack.exe")
+    assert safety.check_action(ENTER, "WhatsApp - Google Chrome", "chrome.exe")
+    assert safety.check_action(dict(text, label="Send message"), "Notes", "notepad.exe")
+    assert safety.check_action(text, "Untitled - Notepad", "notepad.exe") == ""
+
+
+def test_03_unlabelled_click_is_judged_by_the_caption():
+    asked = []
+    agent = make_agent(act({"kind": "click", "x": 5, "y": 5}, say="Placing order"),
+                       confirm=lambda reason, summary: asked.append(reason))
+    assert agent.run("buy it").status == "ask" and asked
