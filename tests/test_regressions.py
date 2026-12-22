@@ -713,3 +713,25 @@ def test_29_claude_has_room_to_think_and_answer(clean_env):
     assert CodexClient(session=session).decide("hi", b"jpg")["say"] == "Hi"
     request = session.post.call_args.kwargs["json"]
     assert request["max_tokens"] >= 8_000 and request["stream"] is True
+
+
+SAY_HI = json.dumps({"choices": [{"message": {"content": json.dumps({"kind": "answer", "say": "Hi", "actions": []})}}]})
+AT_ONCE = {"Retry-After": "0"}
+
+
+def test_30_an_overloaded_server_is_tried_again():
+    session = MagicMock()
+    session.post.side_effect = [http_reply(529, headers=AT_ONCE), http_reply(200, SAY_HI)]
+    client = CodexClient(model="m", base_url="http://localhost:1/v1", session=session)
+    assert client.decide("hi", b"jpg")["say"] == "Hi"
+
+
+def test_30_the_sign_in_is_renewed_once_per_request(clean_env, monkeypatch):
+    clean_env("OPENDIVE_PROVIDER", "chatgpt")
+    renewals = []
+    monkeypatch.setattr(auth, "get_credentials",
+                        lambda force_refresh=False: renewals.append(force_refresh) or ("token", None))
+    session = MagicMock()
+    session.post.side_effect = [http_reply(401), http_reply(503, headers=AT_ONCE), http_reply(200, SAY_HI)]
+    assert CodexClient(session=session).decide("hi", b"jpg")["say"] == "Hi"
+    assert renewals == [False, True, False]

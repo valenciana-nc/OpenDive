@@ -29,7 +29,7 @@ ANTHROPIC_VERSION = "2023-06-01"
 ANTHROPIC_MAX_TOKENS = 16_000  # covers the model's thinking as well as its answer
 GEMINI_OPENAI_BASE = "https://generativelanguage.googleapis.com/v1beta/openai"
 XAI_BASE = "https://api.x.ai/v1"
-RETRYABLE = frozenset({429, 500, 502, 503, 504})
+RETRYABLE = frozenset({429, 500, 502, 503, 504, 529})  # 529: Claude is overloaded
 LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 LOCAL_PRESETS: tuple[tuple[str, str], ...] = (
     ("Ollama", "http://localhost:11434/v1"),
@@ -651,13 +651,15 @@ class CodexClient:
     ) -> str:
         is_local = is_local_base_url(base_url)
         req_timeout = (5, 180) if is_local else (8, 60)
-        refreshed, transient_failures, last_err = False, 0, None
+        refreshed = refresh_now = False
+        transient_failures, last_err = 0, None
         for _ in range(7):
             if abort():
                 raise CancelledError("Stopped by user.")
             url, headers = self._endpoint_and_headers(
-                force_refresh=refreshed, use_api_key=use_api_key, api_key=api_key, base_url=base_url,
+                force_refresh=refresh_now, use_api_key=use_api_key, api_key=api_key, base_url=base_url,
             )
+            refresh_now = False
             headers["X-Client-Request-Id"] = uuid.uuid4().hex
             try:
                 with sess.post(url, headers=headers, json=body, timeout=req_timeout, stream=True) as resp:
@@ -669,7 +671,7 @@ class CodexClient:
                         if resp.status_code == 200:
                             return _read_sse_text(resp, abort)
                         if resp.status_code == 401 and not use_api_key and not refreshed:
-                            refreshed = True
+                            refreshed = refresh_now = True
                             continue
                         raw_err = resp.text or ""
                         err_lower = raw_err[:4096].lower()
