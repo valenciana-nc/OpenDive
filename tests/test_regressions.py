@@ -18,7 +18,7 @@ from PyQt6.QtWidgets import QApplication, QMessageBox
 
 import main
 import opendive
-from opendive import auth, hotkeys, safety, voice, win32_input
+from opendive import auth, hotkeys, lava, safety, voice, win32_input
 from opendive.agent import RunReport, SkydiveAgent
 from opendive.live import LiveRun
 from opendive.client import (
@@ -999,3 +999,22 @@ def test_41_a_cli_that_hangs_is_stopped(claude_cli, monkeypatch):
 def test_41_the_clis_own_error_is_shown(claude_cli):
     with pytest.raises(ClientError, match="Please run claude to sign in"):
         claude_cli("sys.stdin.read(); sys.stderr.write('Please run claude to sign in'); sys.exit(1)")
+
+
+def test_42_an_idle_orb_reuses_its_frames(desktop):
+    lava._smoke.cache_clear()
+    loop = [lava.math.tau * i / 360 for i in range(360)]  # 12 seconds at 30 frames a second
+    first = [lava._ball(64, t, 0.0, False) for t in loop]
+    drawn = lava._smoke.cache_info().misses
+    assert drawn == lava._SMOKE_STEPS
+    assert [lava._ball(64, t, 0.0, False) for t in loop] == first
+    assert lava._smoke.cache_info().misses == drawn  # the second time round costs nothing
+    assert first[0] != first[90]  # and it does move
+
+
+def test_42_the_idle_orb_repaints_less_often(desktop):
+    orb = desktop.c._orb
+    orb.set_state("thinking")
+    busy = orb._timer.interval()
+    orb.set_state("idle")
+    assert orb._timer.interval() > busy

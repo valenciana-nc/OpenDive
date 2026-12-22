@@ -5,7 +5,8 @@ white, lilac, violet and indigo, with a pink plume. A frosted shell fades the co
 white towards the rim and the lit top. One turn per 12 s of flow keeps the loop seamless.
 
 The smoke is soft, so it is computed on a small grid and scaled up; only the rim and
-the edge are drawn at full resolution. That keeps a frame around a few milliseconds.
+the edge are drawn at full resolution. Each frame of the loop is computed once and then
+reused, which keeps an orb that sits on the desktop all day cheap.
 """
 
 from __future__ import annotations
@@ -21,13 +22,14 @@ from PyQt6.QtGui import QColor, QImage, QPainter, QPixmap, QRadialGradient
 from . import ROOT
 
 _SMOKE_GRID = 48
+_SMOKE_STEPS = 240  # different frames of smoke in one loop
 
 _P = np.random.default_rng(5).permutation(256).astype(np.int32)
 _P = np.concatenate([_P, _P])
 _H = _P % 12
 _G = np.array([[1, 1, 0], [-1, 1, 0], [1, -1, 0], [-1, -1, 0], [1, 0, 1], [-1, 0, 1],
                [1, 0, -1], [-1, 0, -1], [0, 1, 1], [0, -1, 1], [0, 1, -1], [0, -1, -1]], np.float32)
-_GX, _GY, _GZ = _G[:, 0].copy(), _G[:, 1].copy(), _G[:, 2].copy()
+_GX, _GY, _GZ = _G[_H, 0], _G[_H, 1], _G[_H, 2]  # one gradient per hash value
 
 _MILK = np.array([248, 246, 255], np.float32)
 _LIGHT = np.array([204, 184, 255], np.float32)
@@ -88,8 +90,7 @@ def _perlin(x, y, z):
     aa, ab, ba, bb = _P[a] + zi, _P[a + 1] + zi, _P[b] + zi, _P[b + 1] + zi
 
     def dot(h, dx, dy, dz):
-        g = _H[h]
-        return _GX[g] * (fx - dx) + _GY[g] * (fy - dy) + _GZ[g] * (fz - dz)
+        return _GX[h] * (fx - dx) + _GY[h] * (fy - dy) + _GZ[h] * (fz - dz)
 
     x00 = dot(aa, 0, 0, 0)
     x00 = x00 + u * (dot(ba, 1, 0, 0) - x00)
@@ -133,8 +134,10 @@ def _turn(sx, z, angle):
     return sx * ca + z * sa, -sx * sa + z * ca
 
 
-def _smoke(t: float, energy: float, muted: bool) -> QImage:
+@lru_cache(maxsize=2 * _SMOKE_STEPS)  # 7 KB each, enough for two whole loops
+def _smoke(step: int, energy: float, muted: bool, color: str) -> QImage:
     """The ball's colour on a small grid: smoke inside, frosted white towards the shell."""
+    t = math.tau * step / _SMOKE_STEPS
     sx, sy, _, z = _sphere(_SMOKE_GRID)
     # Sample a little inside the shell, so the smoke sits in the ball rather than on it.
     depth = 0.75 * z
@@ -154,7 +157,7 @@ def _smoke(t: float, energy: float, muted: bool) -> QImage:
     if energy:
         col = _mix(col, col * 1.12, energy)
 
-    col = col @ _hue_matrix(ORB_COLORS[_orb_color]).T
+    col = col @ _hue_matrix(ORB_COLORS[color]).T
 
     # Frosted shell: colour scatters into white towards the rim and the lit top.
     top = _smooth(0.1, -0.95, sy) * (0.55 + 0.45 * z)
@@ -184,7 +187,8 @@ def _ball(size: int, t: float, energy: float, muted: bool) -> QImage:
     out.fill(Qt.GlobalColor.transparent)
     q = QPainter(out)
     q.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-    q.drawImage(QRectF(0, 0, size, size), _smoke(t, energy, muted))
+    step = round(t * _SMOKE_STEPS / math.tau) % _SMOKE_STEPS
+    q.drawImage(QRectF(0, 0, size, size), _smoke(step, energy, muted, _orb_color))
     q.drawImage(0, 0, lip)
     q.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
     q.drawImage(0, 0, edge)
