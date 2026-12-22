@@ -524,49 +524,21 @@ def _run_desktop(model: str | None, *, base_url: str | None = None, live_window:
         def _setup_hotkeys(self) -> None:
             self._listener = None
             try:
-                hotkey = {p.strip().lower() for p in env("OPENDIVE_HOTKEY", "ctrl+shift+space").split("+") if p.strip()}
-                pressed: set[str] = set()
-                hotkey_armed = True
-                aliases = {"ctrl_l": "ctrl", "ctrl_r": "ctrl", "shift_l": "shift", "shift_r": "shift",
-                           "alt_l": "alt", "alt_r": "alt", " ": "space"}
-
-                def kname(k):
-                    vk = getattr(k, "vk", None)
-                    if isinstance(vk, int):
-                        if 0x41 <= vk <= 0x5A:
-                            return chr(vk).lower()
-                        if 0x30 <= vk <= 0x39:
-                            return chr(vk)
-                        if vk == 0x20:
-                            return "space"
-                    name = getattr(k, "name", None)
-                    if isinstance(name, str) and name:
-                        return aliases.get(name.lower(), name.lower())
-                    raw = getattr(k, "char", None)
-                    if isinstance(raw, str) and raw:
-                        return aliases.get(raw.lower(), raw.lower())
-                    return None
+                hotkey = hotkeys.Hotkey(env("OPENDIVE_HOTKEY", "ctrl+shift+space"), self.sig_toggle_chat.emit)
 
                 def on_press(k):
-                    nonlocal hotkey_armed
-                    n = kname(k)
+                    n = hotkeys.key_name(k)
                     if n == "esc":
                         if self._busy or self._transcribing or self._orb.state in {FloatingOrb.LISTENING, FloatingOrb.SPEAKING}:
                             self._abort.set()
                         self.sig_escape.emit()
                     elif n:
-                        pressed.add(n)
-                        if hotkey and hotkey <= pressed and hotkey_armed:
-                            hotkey_armed = False
-                            self.sig_toggle_chat.emit()
+                        hotkey.press(n)
 
                 def on_release(k):
-                    nonlocal hotkey_armed
-                    n = kname(k)
+                    n = hotkeys.key_name(k)
                     if n:
-                        pressed.discard(n)
-                        if hotkey and not (hotkey <= pressed):
-                            hotkey_armed = True
+                        hotkey.release(n)
 
                 self._listener = hotkeys.listen(on_press, on_release)
             except Exception as exc:

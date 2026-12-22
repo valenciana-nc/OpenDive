@@ -598,3 +598,46 @@ def test_24_turning_hands_free_off_leaves_the_task_running(desktop):
     c._set_hands_free(False)
     assert not c._abort.is_set() and c._orb._status_text == "Opening Notepad" and not c._orb.hands_free
     c._busy = False
+
+
+@pytest.fixture
+def held(monkeypatch):
+    """The keys Windows reports as held."""
+    keys = set()
+    monkeypatch.setattr(hotkeys, "is_down", keys.__contains__)
+    return keys
+
+
+def test_25_plain_space_after_a_missed_release_does_nothing(held):
+    fired = []
+    hotkey = hotkeys.Hotkey("ctrl+shift+space", lambda: fired.append(1))
+    held |= {"ctrl", "shift", "space"}
+    for key in ("ctrl", "shift", "space", "space"):  # the last one is keyboard auto-repeat
+        hotkey.press(key)
+    assert fired == [1]
+    hotkey.release("space")
+    held.clear()  # ctrl and shift were let go on the lock screen, where no release event arrives
+    hotkey.press("space")
+    assert fired == [1]
+    hotkey.release("space")
+    held |= {"ctrl", "shift", "space"}
+    for key in ("ctrl", "shift", "space"):
+        hotkey.press(key)
+    assert fired == [1, 1]
+
+
+def test_25_the_hotkey_still_opens_the_bar(desktop, held):
+    from pynput import keyboard
+
+    held |= {"ctrl", "shift"}
+    for key in (keyboard.Key.ctrl_l, keyboard.Key.shift_r, keyboard.Key.space):
+        desktop.keys["press"](key)
+    assert desktop.c._orb._chat_open
+
+
+def test_25_key_names():
+    from pynput.keyboard import Key, KeyCode
+
+    keys = [Key.cmd_r, Key.ctrl_l, Key.esc, KeyCode.from_vk(0x41), KeyCode.from_char(" "), KeyCode.from_vk(0xFF)]
+    assert [hotkeys.key_name(key) for key in keys] == ["win", "ctrl", "esc", "a", "space", None]
+    assert hotkeys.Hotkey("Win + J", list).keys == {"win", "j"}
