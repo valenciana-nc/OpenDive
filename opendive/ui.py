@@ -279,6 +279,10 @@ class FloatingOrb(QWidget):
 
     def _sync_timer(self) -> None:
         want = self._should_animate()
+        # The idle orb drifts slowly, so 20 frames a second look the same as 30.
+        calm = self.state == self.IDLE and self._hover is None and not (self._chat_open or self._attention)
+        if self._timer.interval() != (50 if calm else 33):
+            self._timer.setInterval(50 if calm else 33)
         if want and not self._timer.isActive():
             self._last_t = self._clock.elapsed() / 1000.0
             self._timer.start()
