@@ -620,7 +620,8 @@ def _run_desktop(model: str | None, *, base_url: str | None = None, live_window:
 
         def _start_goal(self, goal: str) -> None:
             if self._busy:
-                self._show_status("Already working — press Esc to stop.", auto_hide_ms=2500)
+                self._orb.keep_draft(goal)
+                self._show_status("Still working. Your text is kept in the bar.", auto_hide_ms=3500)
                 return
             if self._transcribing or self._orb.state == FloatingOrb.LISTENING:
                 self._discard_voice()

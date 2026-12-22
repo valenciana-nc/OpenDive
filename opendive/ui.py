@@ -391,6 +391,11 @@ class FloatingOrb(QWidget):
             self.toggle_chat(False)
             self.chat_submitted.emit(text)
 
+    def keep_draft(self, text: str) -> None:
+        """Put text back into the quick bar, unless something new was typed there since."""
+        if not self._input.text().strip():
+            self._input.setText(text)
+
     # ----- events -------------------------------------------------------------------------
 
     def eventFilter(self, obj, event):  # type: ignore[override]

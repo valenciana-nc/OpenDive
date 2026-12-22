@@ -520,3 +520,13 @@ def test_18_clicking_yes_during_a_batch_is_not_a_takeover():
                        confirm=confirm)
     report = agent.run("list files")
     assert report.ok and ("type", "dir\n") in driver.calls
+
+
+def test_19_text_sent_while_busy_is_kept(desktop):
+    c = desktop.c
+    c._busy = True
+    c._orb.toggle_chat(True)
+    c._orb._input.setText("also email the report")
+    c._orb._submit()
+    assert c._orb._input.text() == "also email the report" and "kept" in c._orb._status_text
+    c._busy = False
