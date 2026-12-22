@@ -202,12 +202,52 @@ def check_action(
     return ""
 
 
+def _visible(text: str, limit: int = 600) -> str:
+    """Untrusted text made safe to read: line breaks and hidden characters show, and cuts are announced."""
+    clean = "".join("\u23ce" if ch == "\n" else ch if ch.isprintable() else "\u00b7" for ch in text.replace("\r\n", "\n"))
+    if len(clean) <= limit:
+        return clean
+    return f"{clean[:limit - 100]} [{len(clean) - limit} more characters] {clean[-100:]}"
+
+
+def describe(action: dict) -> str:
+    """Say what the action really does. The model's own label is quoted as its claim, never as the fact."""
+    kind = str(action.get("kind") or "")
+    label = _visible(str(action.get("label") or "").strip(), 200)
+    if kind == "type":
+        real = f'Type "{_visible(str(action.get("text") or ""))}"'
+    elif kind == "key":
+        real = "Press " + _visible("+".join(str(k).strip().title() for k in (action.get("keys") or ())), 80)
+    elif kind == "open":
+        real = f'Open "{_visible(str(action.get("text") or ""))}"'
+    elif kind == "scroll":
+        real = "Scroll"
+    elif kind == "wait":
+        real = "Wait"
+    else:
+        real = {"click": "Click", "double_click": "Double-click", "right_click": "Right-click", "drag": "Drag"}.get(kind, kind)
+    return real + (f' - the AI calls this "{label}"' if label else "")
+
+
+def describe_batch(actions: list[dict], window_title: str = "", process: str = "") -> str:
+    where = _visible(window_title, 120) + (f" ({process})" if process else "")
+    lines = [f"{i}. {describe(a)}" for i, a in enumerate(actions, 1)] if len(actions) > 1 else [describe(a) for a in actions]
+    return "\n".join(([f"In: {where}"] if where.strip() else []) + lines)
+
+
+def batch_reasons(
+    actions: list[dict], window_title: str = "", process: str = "", window_class: str = "", *, typed: str | None = None,
+) -> list[str]:
+    """One entry per action: why it needs approval, or ''."""
+    reasons = []
+    for action in actions:
+        reasons.append(check_action(action, window_title, process, window_class, typed=typed))
+        typed = follow_launcher(action, typed)
+    return reasons
+
+
 def check_batch(
     actions: list[dict], window_title: str = "", process: str = "", window_class: str = "", *, typed: str | None = None,
 ) -> str:
-    for action in actions:
-        reason = check_action(action, window_title, process, window_class, typed=typed)
-        if reason:
-            return reason
-        typed = follow_launcher(action, typed)
-    return ""
+    """Every distinct reason in the batch, one per line, or '' when nothing needs approval."""
+    return "\n".join(dict.fromkeys(filter(None, batch_reasons(actions, window_title, process, window_class, typed=typed))))

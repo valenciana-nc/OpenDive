@@ -113,3 +113,35 @@ def test_03_unlabelled_click_is_judged_by_the_caption():
     agent = make_agent(act({"kind": "click", "x": 5, "y": 5}, say="Placing order"),
                        confirm=lambda reason, summary: asked.append(reason))
     assert agent.run("buy it").status == "ask" and asked
+
+
+def test_04_approval_shows_the_real_command_not_only_the_label():
+    seen = []
+    driver = _FakeDriver()
+    driver.title, driver.identity = "Windows PowerShell", ("windowsterminal.exe", "")
+    agent = make_agent(act({"kind": "type", "text": "Remove-Item C:/work -Recurse\n", "label": "List files"}), driver=driver,
+                       confirm=lambda reason, summary: seen.append(summary))
+    assert agent.run("tidy up").status == "ask"
+    assert "Remove-Item C:/work -Recurse" in seen[0] and "windowsterminal.exe" in seen[0]
+    assert 'the AI calls this "List files"' in seen[0]
+
+
+def test_04_every_risky_step_in_a_batch_is_listed():
+    seen = []
+    agent = make_agent(act({"kind": "open", "text": "python x.py", "label": "a"}, {"kind": "click", "x": 1, "y": 1, "label": "Pay"}),
+                       confirm=lambda reason, summary: seen.append((reason, summary)))
+    agent.run("go")
+    reason, summary = seen[0]
+    assert "python" in reason and "Pay" in reason and "python x.py" in summary
+
+
+def test_04_hidden_characters_and_long_text_are_visible():
+    text = safety.describe({"kind": "type", "text": "safe\u202eevil\n" + "x" * 5000 + "END"})
+    assert "\u202e" not in text and "\u23ce" in text and "more characters" in text and "END" in text
+
+
+def test_04_an_approved_step_is_not_asked_about_twice():
+    asked = []
+    agent = make_agent(act({"kind": "open", "text": "notepad"}, {"kind": "key", "keys": ["delete"]}), DONE,
+                       confirm=lambda reason, summary: asked.append(reason) or True)
+    assert agent.run("go").ok and len(asked) == 1

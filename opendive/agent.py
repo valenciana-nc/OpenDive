@@ -208,10 +208,11 @@ class SkydiveAgent:
                     if say and not str(a.get("label") or "").strip():
                         a["label"] = say  # the policy reads labels, so an unlabelled step borrows the caption
                 # Judge the window that is in front now; it may have changed while the model was thinking.
-                reason = safety.check_batch(actions, *self._window(self.driver.foreground_hwnd()), typed=launcher)
+                window = self._window(self.driver.foreground_hwnd())
+                reasons = safety.batch_reasons(actions, *window, typed=launcher)
+                reason = "\n".join(dict.fromkeys(filter(None, reasons)))
                 if reason:
-                    summary = "; ".join(a.get("label") or a.get("kind", "") for a in actions)
-                    if self.confirm is None or not self.confirm(reason, summary):
+                    if self.confirm is None or not self.confirm(reason, safety.describe_batch(actions, *window[:2])):
                         return RunReport(False, "ask", f"Confirmation required: {reason}", steps, total_actions, time.monotonic() - started)
                     check_cancel()
 
@@ -228,9 +229,10 @@ class SkydiveAgent:
                     if idx > 0:
                         live_hwnd = self.driver.foreground_hwnd()
                         if live_hwnd and live_hwnd != before_hwnd:
-                            mid_reason = safety.check_action(action, *self._window(live_hwnd), typed=launcher)
-                            if mid_reason:
-                                summary = action.get("label") or action.get("kind", "")
+                            window = self._window(live_hwnd)
+                            mid_reason = safety.check_action(action, *window, typed=launcher)
+                            if mid_reason and mid_reason != reasons[idx]:  # not already approved with the batch
+                                summary = safety.describe_batch([action], *window[:2])
                                 if self.confirm is None or not self.confirm(mid_reason, summary):
                                     return RunReport(False, "ask", f"Confirmation required: {mid_reason}", steps, total_actions, time.monotonic() - started)
                                 check_cancel()

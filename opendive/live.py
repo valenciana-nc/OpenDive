@@ -145,7 +145,7 @@ class LiveRun:
             action = decision["actions"][0]
             reason = safety.check_batch([action], self.target.title, process_name(self.target.pid))
             if reason:
-                allowed = self.agent.confirm and feed.confirm(self.agent.confirm, reason, action["label"])
+                allowed = self.agent.confirm and feed.confirm(self.agent.confirm, reason, safety.describe(action))
                 if not allowed:
                     if self.abort():
                         raise CancelledError("Stopped by user.")
