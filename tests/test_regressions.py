@@ -11,8 +11,8 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
-from PyQt6.QtCore import QEvent, QRect
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtCore import QEvent, QRect, Qt
+from PyQt6.QtWidgets import QApplication, QMessageBox
 
 import main
 import opendive
@@ -771,3 +771,11 @@ def test_32_an_unfinished_task_is_remembered(ending, status, remembered):
     assert agent.run("try again").ok
     history = agent.client.decide.call_args.kwargs["history"]
     assert [turn["content"][0]["text"] for turn in history] == ["rename the file to notes", remembered]
+
+
+def test_33_the_approval_box_stays_on_top(desktop, monkeypatch):
+    boxes = []
+    monkeypatch.setattr(QMessageBox, "exec", lambda box: boxes.append(box) or QMessageBox.StandardButton.Yes)
+    assert main._approval_box("This sends a message.", "Click Send", threading.Event())
+    flags = boxes[0].windowFlags()
+    assert flags & Qt.WindowType.WindowStaysOnTopHint and flags & Qt.WindowType.Dialog

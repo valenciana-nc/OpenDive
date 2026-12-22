@@ -42,6 +42,8 @@ def _approval_box(reason: str, summary: str, abort: threading.Event) -> bool:
     box.setText(f"{reason}\n\n{summary}")
     box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
     box.setDefaultButton(QMessageBox.StandardButton.No)
+    # It has no parent window, so without this it can open behind the app that OpenDive is controlling.
+    box.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint)
     timer = QTimer(box)
     timer.timeout.connect(lambda: box.reject() if abort.is_set() else None)
     timer.start(50)
