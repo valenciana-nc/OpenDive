@@ -427,6 +427,48 @@ class OpenDiveUiTests(unittest.TestCase):
         finally:
             dlg.deleteLater()
 
+    def test_settings_unified_provider_tabs_for_claude_gemini_and_grok(self) -> None:
+        dlg = SettingsDialog(email=None, model="gpt-6.1-terra", active_provider="gemini")
+        cli_saved = []
+        preset_saved = []
+        dlg.claude_cli_saved.connect(cli_saved.append)
+        dlg.provider_api_saved.connect(lambda p, k, m: preset_saved.append((p, k, m)))
+        try:
+            self.assertEqual(dlg._provider_ids, ["chatgpt", "claude", "gemini", "grok", "local", "api"])
+            self.assertEqual(dlg._provider_pages.currentIndex(), dlg._provider_ids.index("gemini"))
+
+            # Claude CLI requires installed claude binary
+            with patch("opendive.settings.find_claude_cli", return_value=None):
+                dlg._on_save_claude_cli()
+                self.assertEqual(cli_saved, [])
+            with patch("opendive.settings.find_claude_cli", return_value="C:/bin/claude.exe"):
+                dlg._claude_cli_model.setCurrentText("claude-sonnet-4-6")
+                dlg._on_save_claude_cli()
+                self.assertEqual(cli_saved, ["claude-sonnet-4-6"])
+
+            # Gemini & Grok preset API cards validate and emit cleanly
+            for prov, key, model in (
+                ("claude", "sk-ant-123", "claude-opus-4-6"),
+                ("gemini", "AIza-test", "gemini-2.5-flash"),
+                ("grok", "xai-test", "grok-4"),
+            ):
+                inp, combo, _msg = dlg._preset_inputs[prov]
+                inp.setText("")
+                dlg._on_save_preset_api(prov)
+                inp.setText(key)
+                combo.setCurrentText(model)
+                dlg._on_save_preset_api(prov)
+            self.assertEqual(
+                preset_saved,
+                [
+                    ("claude", "sk-ant-123", "claude-opus-4-6"),
+                    ("gemini", "AIza-test", "gemini-2.5-flash"),
+                    ("grok", "xai-test", "grok-4"),
+                ],
+            )
+        finally:
+            dlg.deleteLater()
+
     def test_pointer_window_secondary_monitor_mixed_dpi_mapping(self) -> None:
         from unittest.mock import MagicMock
         from PyQt6.QtCore import QRect

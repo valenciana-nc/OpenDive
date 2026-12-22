@@ -10,16 +10,27 @@ from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtGui import QFont
 from PyQt6.QtWidgets import (
     QButtonGroup, QCheckBox, QComboBox, QDialog, QFormLayout, QFrame, QHBoxLayout, QLabel, QLineEdit,
-    QPushButton, QScrollArea, QStackedWidget, QVBoxLayout, QWidget,
+    QPushButton, QStackedWidget, QVBoxLayout, QWidget,
 )
 
 from . import DEFAULT_MODEL, env
-from .client import LOCAL_PRESETS, discover_local_models, is_local_base_url, validate_base_url
+from .client import (
+    CLAUDE_MODELS, GEMINI_MODELS, GROK_MODELS, LOCAL_PRESETS,
+    discover_local_models, find_claude_cli, is_local_base_url, validate_base_url,
+)
 from .lava import ORB_COLORS, tint
 from .style import TOKENS, theme_qss
 from .win32_input import apply_window_theme
 
 SECTIONS = ("Provider", "Appearance", "Voice")
+PROVIDER_TABS: tuple[tuple[str, str], ...] = (
+    ("chatgpt", "ChatGPT"),
+    ("claude", "Claude"),
+    ("gemini", "Gemini"),
+    ("grok", "Grok"),
+    ("local", "Local"),
+    ("api", "Custom API"),
+)
 
 
 def _card(title: str, desc: str = "") -> tuple[QFrame, QVBoxLayout]:
@@ -49,6 +60,8 @@ class SettingsDialog(QDialog):
     chatgpt_login_requested = pyqtSignal()
     chatgpt_use_requested = pyqtSignal()
     chatgpt_logout_requested = pyqtSignal()
+    claude_cli_saved = pyqtSignal(str)  # model
+    provider_api_saved = pyqtSignal(str, str, str)  # provider, api_key, model
     local_provider_saved = pyqtSignal(str, str)  # base_url, model
     api_key_saved = pyqtSignal(str, str, str)  # api_key, base_url, model
     dark_mode_toggled = pyqtSignal(bool)
@@ -58,16 +71,17 @@ class SettingsDialog(QDialog):
     _local_models_ready = pyqtSignal(object, str)
 
     def __init__(
-        self, *, email: str | None, model: str, provider_summary: str = "", dark: bool = False,
-        orb_color: str = "purple", speak_replies: bool = False, listen_on_start: bool = False,
+        self, *, email: str | None, model: str, provider_summary: str = "", active_provider: str = "chatgpt",
+        dark: bool = False, orb_color: str = "purple", speak_replies: bool = False, listen_on_start: bool = False,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._dark = bool(dark)
         self._login_pending = False
         self._detecting_local = False
+        self._active_provider = "claude" if active_provider == "claude_cli" else active_provider
         self.setWindowTitle("OpenDive settings")
-        self.setFixedWidth(540)
+        self.setFixedWidth(560)
         self._local_models_ready.connect(self._on_local_models_ready)
 
         root = QVBoxLayout(self)
@@ -113,16 +127,58 @@ class SettingsDialog(QDialog):
     # ----- pages ------------------------------------------------------------------------------
 
     def _provider_page(self, model: str) -> QWidget:
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        scroll.setMaximumHeight(520)
         page = QWidget()
         col = QVBoxLayout(page)
-        col.setContentsMargins(0, 0, 6, 0)
-        col.setSpacing(12)
+        col.setContentsMargins(0, 0, 0, 0)
+        col.setSpacing(10)
 
+        pnav = QHBoxLayout()
+        pnav.setSpacing(4)
+        self._provider_nav = QButtonGroup(self)
+        self._provider_pages = QStackedWidget()
+        self._provider_ids = [pid for pid, _ in PROVIDER_TABS]
+        cards = {
+            "chatgpt": self._build_chatgpt_card(),
+            "claude": self._build_claude_card(model),
+            "gemini": self._build_preset_api_card(
+                provider="gemini",
+                title="Google Gemini",
+                desc="Use a Google AI Studio API key (free tier or paid). Direct consumer Google OAuth is restricted by Google for third-party apps.",
+                env_key="GEMINI_API_KEY",
+                placeholder="AIza...",
+                models=GEMINI_MODELS,
+                current_model=model if self._active_provider == "gemini" else "",
+                button_text="Use Gemini",
+            ),
+            "grok": self._build_preset_api_card(
+                provider="grok",
+                title="xAI Grok",
+                desc="Connect xAI's official API (https://api.x.ai/v1) with vision-capable Grok models.",
+                env_key="XAI_API_KEY",
+                placeholder="xai-...",
+                models=GROK_MODELS,
+                current_model=model if self._active_provider == "grok" else "",
+                button_text="Use Grok",
+            ),
+            "local": self._build_local_card(model),
+            "api": self._build_custom_api_card(model),
+        }
+        for i, (pid, label) in enumerate(PROVIDER_TABS):
+            btn = _btn(label, "Tab")
+            btn.setCheckable(True)
+            self._provider_nav.addButton(btn, i)
+            pnav.addWidget(btn)
+            self._provider_pages.addWidget(cards[pid])
+        pnav.addStretch()
+        self._provider_nav.idClicked.connect(self.show_provider)
+        col.addLayout(pnav)
+        col.addWidget(self._provider_pages)
+        col.addStretch()
+        initial_idx = self._provider_ids.index(self._active_provider) if self._active_provider in self._provider_ids else 0
+        self.show_provider(initial_idx)
+        return page
+
+    def _build_chatgpt_card(self) -> QWidget:
         cg, cg_col = _card("ChatGPT", "Use your ChatGPT subscription without an API key.")
         self._cg_status = QLabel("", objectName="MutedText")
         self._cg_status.setTextFormat(Qt.TextFormat.PlainText)
@@ -140,8 +196,116 @@ class SettingsDialog(QDialog):
             row.addWidget(btn)
         row.addStretch()
         cg_col.addLayout(row)
-        col.addWidget(cg)
+        return cg
 
+    def _build_claude_card(self, model: str) -> QWidget:
+        wrap = QWidget()
+        col = QVBoxLayout(wrap)
+        col.setContentsMargins(0, 0, 0, 0)
+        col.setSpacing(10)
+
+        cli_card, cli_col = _card(
+            "Claude subscription (via Claude Code CLI)",
+            "Uses your locally installed, signed-in `claude` CLI against your Claude Pro, Max, or Ultra plan.",
+        )
+        detected = find_claude_cli()
+        self._claude_cli_status = QLabel(
+            f"✓ Found Claude CLI: {detected}" if detected
+            else "Claude CLI (`claude`) not found on PATH. Install Claude Code and run `claude` to sign in.",
+            objectName="MutedText",
+        )
+        self._claude_cli_status.setTextFormat(Qt.TextFormat.PlainText)
+        self._claude_cli_status.setWordWrap(True)
+        cli_col.addWidget(self._claude_cli_status)
+
+        cform = QFormLayout()
+        cform.setSpacing(8)
+        self._claude_cli_model = QComboBox()
+        self._claude_cli_model.setEditable(True)
+        self._claude_cli_model.addItems(CLAUDE_MODELS)
+        if self._active_provider == "claude" and model:
+            self._claude_cli_model.setCurrentText(model)
+        cform.addRow("Model", self._claude_cli_model)
+        cli_col.addLayout(cform)
+
+        self._claude_cli_msg = QLabel("")
+        self._claude_cli_msg.setTextFormat(Qt.TextFormat.PlainText)
+        self._claude_cli_msg.setWordWrap(True)
+        self._claude_cli_msg.hide()
+        cli_col.addWidget(self._claude_cli_msg)
+
+        cli_row = QHBoxLayout()
+        cli_row.addStretch()
+        self._claude_cli_btn = _btn("Use Claude subscription", "PrimaryBtn")
+        self._claude_cli_btn.clicked.connect(self._on_save_claude_cli)
+        cli_row.addWidget(self._claude_cli_btn)
+        cli_col.addLayout(cli_row)
+        col.addWidget(cli_card)
+
+        api_card = self._build_preset_api_card(
+            provider="claude",
+            title="Claude API key",
+            desc="Use an Anthropic Console API key (or monthly API credits included with Max/Ultra plans).",
+            env_key="ANTHROPIC_API_KEY",
+            placeholder="sk-ant-...",
+            models=CLAUDE_MODELS,
+            current_model=model if self._active_provider == "claude" else "",
+            button_text="Use Claude API",
+        )
+        col.addWidget(api_card)
+        return wrap
+
+    def _build_preset_api_card(
+        self, *, provider: str, title: str, desc: str, env_key: str, placeholder: str,
+        models: tuple[str, ...], current_model: str, button_text: str,
+    ) -> QWidget:
+        card, col = _card(title, desc)
+        form = QFormLayout()
+        form.setSpacing(8)
+        key_input = QLineEdit(env(env_key))
+        key_input.setPlaceholderText(placeholder)
+        key_input.setEchoMode(QLineEdit.EchoMode.Password)
+        key_row = QHBoxLayout()
+        key_row.setSpacing(6)
+        key_row.addWidget(key_input, 1)
+        show_btn = _btn("Show")
+        show_btn.setCheckable(True)
+        show_btn.toggled.connect(
+            lambda vis, inp=key_input, btn=show_btn: (
+                inp.setEchoMode(QLineEdit.EchoMode.Normal if vis else QLineEdit.EchoMode.Password),
+                btn.setText("Hide" if vis else "Show"),
+            )
+        )
+        key_row.addWidget(show_btn)
+        form.addRow("API key", key_row)
+
+        model_combo = QComboBox()
+        model_combo.setEditable(True)
+        model_combo.addItems(models)
+        if current_model:
+            model_combo.setCurrentText(current_model)
+        form.addRow("Model", model_combo)
+        col.addLayout(form)
+
+        msg = QLabel("")
+        msg.setTextFormat(Qt.TextFormat.PlainText)
+        msg.setWordWrap(True)
+        msg.hide()
+        col.addWidget(msg)
+
+        save_row = QHBoxLayout()
+        save_row.addStretch()
+        save_btn = _btn(button_text, "PrimaryBtn")
+        save_btn.clicked.connect(lambda _=False, p=provider: self._on_save_preset_api(p))
+        save_row.addWidget(save_btn)
+        col.addLayout(save_row)
+
+        if not hasattr(self, "_preset_inputs"):
+            self._preset_inputs: dict[str, tuple[QLineEdit, QComboBox, QLabel]] = {}
+        self._preset_inputs[provider] = (key_input, model_combo, msg)
+        return card
+
+    def _build_local_card(self, model: str) -> QWidget:
         loc, loc_col = _card(
             "Local model",
             "Run offline with Ollama, LM Studio, or llama.cpp using a vision-capable model (no API key needed).",
@@ -193,9 +357,11 @@ class SettingsDialog(QDialog):
         local_save.clicked.connect(self._on_save_local)
         local_save_row.addWidget(local_save)
         loc_col.addLayout(local_save_row)
-        col.addWidget(loc)
+        return loc
 
-        ak, ak_col = _card("API key", "Connect OpenAI or a compatible service such as OpenRouter, xAI, or Gemini.")
+    def _build_custom_api_card(self, model: str) -> QWidget:
+        existing_base = env("OPENDIVE_API_BASE_URL")
+        ak, ak_col = _card("Custom API", "Connect OpenAI, OpenRouter, or any OpenAI/Anthropic-compatible endpoint.")
         form = QFormLayout()
         form.setSpacing(8)
         self._key_input = QLineEdit(env("OPENAI_API_KEY"))
@@ -227,10 +393,13 @@ class SettingsDialog(QDialog):
         save.clicked.connect(self._on_save_api)
         save_row.addWidget(save)
         ak_col.addLayout(save_row)
-        col.addWidget(ak)
-        col.addStretch()
-        scroll.setWidget(page)
-        return scroll
+        return ak
+
+    def show_provider(self, index: int) -> None:
+        self._provider_pages.setCurrentIndex(index)
+        btn = self._provider_nav.button(index)
+        if btn is not None:
+            btn.setChecked(True)
 
     def _appearance_page(self) -> QWidget:
         page = QWidget()
@@ -336,6 +505,9 @@ class SettingsDialog(QDialog):
         msg_css = f"color: {'#e1caff' if self._dark else '#622099'}; font-size: 8.5pt;"
         self._api_msg.setStyleSheet(msg_css)
         self._local_msg.setStyleSheet(msg_css)
+        self._claude_cli_msg.setStyleSheet(msg_css)
+        for _inp, _combo, lbl in self._preset_inputs.values():
+            lbl.setStyleSheet(msg_css)
         if self.isVisible():
             apply_window_theme(self, self._dark)
 
@@ -472,6 +644,45 @@ class SettingsDialog(QDialog):
         self._local_msg.setText(f"Saved. Local model {model} is now active.")
         self._local_msg.show()
         self.local_provider_saved.emit(base, model)
+
+    def _on_save_claude_cli(self) -> None:
+        model = self._claude_cli_model.currentText().strip() or CLAUDE_MODELS[0]
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in model):
+            self._claude_cli_msg.setText("Model name contains invalid control characters.")
+            self._claude_cli_msg.show()
+            return
+        if not find_claude_cli():
+            self._claude_cli_msg.setText("Claude CLI (`claude`) was not found on PATH. Install Claude Code and run `claude` first.")
+            self._claude_cli_msg.show()
+            return
+        self._claude_cli_msg.setText(f"Saved. Claude subscription ({model}) is now active.")
+        self._claude_cli_msg.show()
+        self.claude_cli_saved.emit(model)
+
+    def _on_save_preset_api(self, provider: str) -> None:
+        key_input, model_combo, msg = self._preset_inputs[provider]
+        key = key_input.text().strip()
+        model = model_combo.currentText().strip()
+        if not key:
+            msg.setText("Enter an API key first.")
+            msg.show()
+            return
+        if not key.isascii() or any(ord(ch) < 32 or ord(ch) == 127 for ch in key):
+            msg.setText("API key must contain only standard ASCII characters.")
+            msg.show()
+            return
+        if not model:
+            msg.setText("Select or enter a model name first.")
+            msg.show()
+            return
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in model):
+            msg.setText("Model name contains invalid control characters.")
+            msg.show()
+            return
+        label = {"claude": "Claude API", "gemini": "Gemini", "grok": "Grok"}.get(provider, provider.title())
+        msg.setText(f"Saved. {label} ({model}) is now active.")
+        msg.show()
+        self.provider_api_saved.emit(provider, key, model)
 
     def _on_save_api(self) -> None:
         key = self._key_input.text().strip()

@@ -3,7 +3,11 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import re
+import shutil
+import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -17,6 +21,10 @@ from . import DEFAULT_EFFORT, DEFAULT_MODEL, auth, env, env_bool
 CODEX_URL = "https://chatgpt.com/backend-api/codex/responses"
 API_URL = "https://api.openai.com/v1/responses"
 OPENAI_BASE = "https://api.openai.com/v1"
+ANTHROPIC_BASE = "https://api.anthropic.com/v1"
+ANTHROPIC_VERSION = "2023-06-01"
+GEMINI_OPENAI_BASE = "https://generativelanguage.googleapis.com/v1beta/openai"
+XAI_BASE = "https://api.x.ai/v1"
 RETRYABLE = frozenset({429, 500, 502, 503, 504})
 LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 LOCAL_PRESETS: tuple[tuple[str, str], ...] = (
@@ -24,6 +32,41 @@ LOCAL_PRESETS: tuple[tuple[str, str], ...] = (
     ("LM Studio", "http://localhost:1234/v1"),
     ("llama.cpp", "http://localhost:8080/v1"),
 )
+CLAUDE_MODELS: tuple[str, ...] = (
+    "claude-sonnet-4-6",
+    "claude-opus-4-6",
+    "claude-haiku-4-5",
+)
+GEMINI_MODELS: tuple[str, ...] = (
+    "gemini-2.5-flash",
+    "gemini-2.5-pro",
+    "gemini-2.5-flash-lite",
+)
+GROK_MODELS: tuple[str, ...] = (
+    "grok-4",
+    "grok-4-fast-non-reasoning",
+    "grok-2-vision-1212",
+)
+
+
+def is_anthropic_base_url(value: str) -> bool:
+    raw = (value or "").strip().rstrip("/")
+    if not raw:
+        return False
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return False
+    host = (parsed.hostname or "").lower()
+    return host == "api.anthropic.com" or host.endswith(".anthropic.com")
+
+
+def find_claude_cli(explicit_path: str = "") -> str | None:
+    """Locate the user's installed official Claude Code CLI binary, if available."""
+    candidate = (explicit_path or env("OPENDIVE_CLAUDE_CLI_PATH")).strip()
+    if candidate:
+        return candidate if os.path.isfile(candidate) else shutil.which(candidate)
+    return shutil.which("claude")
 
 
 def is_local_base_url(value: str) -> bool:
@@ -169,6 +212,7 @@ class CodexClient:
         self._tls = threading.local()
         self._lock = threading.RLock()
         self._active_resp: requests.Response | None = None
+        self._active_proc: subprocess.Popen[str] | None = None
         self.reload()
 
     def _get_session(self) -> requests.Session:
@@ -181,12 +225,18 @@ class CodexClient:
         return sess
 
     def abort_active(self) -> None:
-        """Close any active streaming HTTP response so cancellation unblocks promptly."""
+        """Close any active streaming HTTP response or CLI subprocess so cancellation unblocks promptly."""
         with self._lock:
             resp = self._active_resp
+            proc = self._active_proc
         if resp is not None:
             try:
                 resp.close()
+            except Exception:
+                pass
+        if proc is not None:
+            try:
+                proc.terminate()
             except Exception:
                 pass
 
@@ -195,29 +245,92 @@ class CodexClient:
             self.model = self._explicit_model or env("OPENDIVE_MODEL", DEFAULT_MODEL)
             self.effort = self._explicit_effort or env("OPENDIVE_EFFORT", DEFAULT_EFFORT)
             self.fast = env_bool("OPENDIVE_FAST", True) if self._explicit_fast is None else self._explicit_fast
+            self._provider = ""
             self._api_key = env("OPENAI_API_KEY")
             self._base_url = (
                 self._explicit_base_url
                 if self._explicit_base_url is not None
                 else env("OPENDIVE_API_BASE_URL").rstrip("/")
             )
+            self._use_local = False
+            self._use_anthropic = False
+            self._use_claude_cli = False
+
+            explicit_provider = "" if self._explicit_base_url is not None else env("OPENDIVE_PROVIDER").lower()
+            if explicit_provider == "claude_cli":
+                self._provider = "claude_cli"
+                self._use_claude_cli = True
+                self._use_api_key = True
+                return
+            if explicit_provider == "claude":
+                self._provider = "claude"
+                self._api_key = env("ANTHROPIC_API_KEY") or self._api_key
+                self._base_url = ANTHROPIC_BASE
+                self._use_anthropic = True
+                self._use_api_key = bool(self._api_key)
+                return
+            if explicit_provider == "gemini":
+                self._provider = "gemini"
+                self._api_key = env("GEMINI_API_KEY") or self._api_key
+                self._base_url = GEMINI_OPENAI_BASE
+                self._use_api_key = bool(self._api_key)
+                return
+            if explicit_provider == "grok":
+                self._provider = "grok"
+                self._api_key = env("XAI_API_KEY") or self._api_key
+                self._base_url = XAI_BASE
+                self._use_api_key = bool(self._api_key)
+                return
+            if explicit_provider == "chatgpt":
+                self._provider = "chatgpt"
+                self._use_api_key = False
+                return
+
             explicit_local = self._explicit_base_url is not None and is_local_base_url(self._explicit_base_url)
             self._use_local = (
                 explicit_local
                 or (
-                    (env_bool("OPENDIVE_USE_LOCAL", False) or env_bool("OPENDIVE_USE_API_KEY", False))
+                    (explicit_provider == "local" or env_bool("OPENDIVE_USE_LOCAL", False) or env_bool("OPENDIVE_USE_API_KEY", False))
                     and is_local_base_url(self._base_url)
                 )
             )
             self._use_api_key = (
                 self._use_local
+                or (explicit_provider == "api" and bool(self._api_key))
                 or (env_bool("OPENDIVE_USE_API_KEY", False) and bool(self._api_key))
                 or (self._explicit_base_url is not None and bool(self._api_key))
             )
+            self._use_anthropic = self._use_api_key and is_anthropic_base_url(self._base_url)
+            if self._use_local:
+                self._provider = "local"
+            elif self._use_anthropic:
+                self._provider = "claude"
+            elif self._use_api_key:
+                self._provider = "api"
+            else:
+                self._provider = "chatgpt"
+
+    @property
+    def active_provider(self) -> str:
+        with self._lock:
+            return self._provider
+
+    @property
+    def uses_chatgpt(self) -> bool:
+        with self._lock:
+            return self._provider == "chatgpt" and not self._use_api_key
 
     @property
     def provider_summary(self) -> str:
         with self._lock:
+            if self._use_claude_cli:
+                return f"{self.model} · Claude (CLI)"
+            if self._provider == "claude":
+                return f"{self.model} · Claude API"
+            if self._provider == "gemini":
+                return f"{self.model} · Gemini"
+            if self._provider == "grok":
+                return f"{self.model} · Grok"
             if self._use_local:
                 parsed = urlsplit(self._base_url)
                 host = parsed.netloc or parsed.hostname or "localhost"
@@ -231,21 +344,30 @@ class CodexClient:
         with self._lock:
             return self._use_api_key and bool(self._base_url) and self._base_url.rstrip("/") != OPENAI_BASE
 
-    def _snapshot(self) -> tuple[str, str, bool, bool, str, str]:
+    def _snapshot(self) -> tuple[str, str, bool, bool, str, str, str]:
         with self._lock:
-            return self.model, self.effort, self.fast, self._use_api_key, self._api_key, self._base_url
+            return self.model, self.effort, self.fast, self._use_api_key, self._api_key, self._base_url, self._provider
 
     def _endpoint_and_headers(
         self, *, force_refresh: bool = False, use_api_key: bool | None = None, api_key: str | None = None,
         base_url: str | None = None,
     ) -> tuple[str, dict[str, str]]:
         if use_api_key is None or api_key is None or base_url is None:
-            _, _, _, use_api_key, api_key, base_url = self._snapshot()
+            _, _, _, use_api_key, api_key, base_url, _ = self._snapshot()
         if use_api_key:
             if base_url:
                 err = validate_base_url(base_url)
                 if err:
                     raise ClientError(err)
+            if is_anthropic_base_url(base_url):
+                url = base_url if base_url.endswith("/messages") else f"{base_url}/messages"
+                headers = {
+                    "Content-Type": "application/json",
+                    "anthropic-version": ANTHROPIC_VERSION,
+                }
+                if api_key:
+                    headers["x-api-key"] = api_key
+                return url, headers
             is_custom = bool(base_url) and base_url.rstrip("/") != OPENAI_BASE
             if is_custom:
                 url = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
@@ -271,12 +393,24 @@ class CodexClient:
         note: str = "", should_abort: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         abort = should_abort or (lambda: False)
-        model, effort, fast, use_api_key, api_key, base_url = self._snapshot()
-        is_custom = use_api_key and bool(base_url) and base_url.rstrip("/") != OPENAI_BASE
+        model, effort, fast, use_api_key, api_key, base_url, provider = self._snapshot()
         prompt = f"Goal: {goal}" + (f"\nActive window: {window_title}" if window_title else "") + (f"\nLast step: {note}" if note else "")
-        data_url = f"data:image/jpeg;base64,{base64.b64encode(jpeg).decode('ascii')}"
+        b64_jpeg = base64.b64encode(jpeg).decode("ascii")
+        if provider == "claude_cli":
+            return _parse_step(self._decide_claude_cli(model, prompt, b64_jpeg, history=history, abort=abort))
+        if use_api_key and is_anthropic_base_url(base_url):
+            msgs = _anthropic_messages(prompt, b64_jpeg, history=history)
+            body: dict[str, Any] = {
+                "model": model,
+                "max_tokens": 1024,
+                "system": SYSTEM_PROMPT + "\nReturn ONLY valid JSON matching:\n" + json.dumps(STEP_SCHEMA),
+                "messages": msgs,
+            }
+            return _parse_step(self._stream_request(body, abort, use_api_key=use_api_key, api_key=api_key, base_url=base_url))
+        is_custom = use_api_key and bool(base_url) and base_url.rstrip("/") != OPENAI_BASE
+        data_url = f"data:image/jpeg;base64,{b64_jpeg}"
         if is_custom:
-            msgs: list[dict[str, Any]] = [
+            msgs = [
                 {"role": "system", "content": SYSTEM_PROMPT + "\nReturn ONLY valid JSON matching:\n" + json.dumps(STEP_SCHEMA)},
             ]
             for h in list(history or ())[-8:]:
@@ -284,7 +418,7 @@ class CodexClient:
                 if txt:
                     msgs.append({"role": h.get("role", "user"), "content": txt})
             msgs.append({"role": "user", "content": [{"type": "text", "text": prompt}, {"type": "image_url", "image_url": {"url": data_url}}]})
-            body: dict[str, Any] = {
+            body = {
                 "model": model,
                 "messages": msgs,
                 "response_format": {"type": "json_object"},
@@ -304,12 +438,129 @@ class CodexClient:
             body["service_tier"] = "priority"
         return _parse_step(self._stream_request(body, abort, use_api_key=use_api_key, api_key=api_key, base_url=base_url))
 
+    def _decide_claude_cli(
+        self, model: str, prompt: str, b64_jpeg: str, *, history: list[dict[str, Any]] | None = None,
+        abort: Callable[[], bool],
+    ) -> str:
+        cli = find_claude_cli()
+        if not cli:
+            raise ClientError(
+                "Claude CLI (`claude`) was not found on PATH. Install Claude Code and run `claude` to sign in with your Claude subscription."
+            )
+        if abort():
+            raise CancelledError("Stopped by user.")
+        hist_lines: list[str] = []
+        for h in list(history or ())[-8:]:
+            txt = " ".join(c.get("text", "") for c in (h.get("content") or ()) if isinstance(c, dict))
+            if txt:
+                hist_lines.append(f"{h.get('role', 'user')}: {txt}")
+        full_prompt = ("\n".join(hist_lines) + "\n\n" if hist_lines else "") + prompt
+        payload = json.dumps({
+            "type": "user",
+            "message": {
+                "role": "user",
+                "content": [
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": b64_jpeg}},
+                    {"type": "text", "text": full_prompt},
+                ],
+            },
+        }) + "\n"
+        cmd = [
+            cli,
+            "-p",
+            "--input-format", "stream-json",
+            "--output-format", "stream-json",
+            "--verbose",
+            "--tools", "",
+            "--no-session-persistence",
+            "--system-prompt", SYSTEM_PROMPT + "\nReturn ONLY valid JSON matching:\n" + json.dumps(STEP_SCHEMA),
+        ]
+        if model:
+            cmd.extend(["--model", model])
+        # Unset ANTHROPIC_API_KEY so the user's Claude subscription login is used instead of pay-per-token API billing.
+        sub_env = {k: v for k, v in os.environ.items() if k.upper() != "ANTHROPIC_API_KEY"}
+        kwargs: dict[str, Any] = {
+            "stdin": subprocess.PIPE,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "env": sub_env,
+        }
+        if sys.platform == "win32":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            proc = subprocess.Popen(cmd, **kwargs)
+        except OSError as exc:
+            raise ClientError(f"Could not launch Claude CLI ({cli}): {exc}") from exc
+        with self._lock:
+            self._active_proc = proc
+        try:
+            assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+            try:
+                proc.stdin.write(payload)
+                proc.stdin.close()
+            except OSError as exc:
+                raise ClientError(f"Failed sending screenshot to Claude CLI: {exc}") from exc
+            result_text = ""
+            assistant_chunks: list[str] = []
+            for raw_line in proc.stdout:
+                if abort():
+                    proc.terminate()
+                    raise CancelledError("Stopped by user.")
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    ev = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(ev, dict):
+                    continue
+                etype = ev.get("type")
+                if etype == "result":
+                    if ev.get("is_error"):
+                        msg = str(ev.get("result") or ev.get("error") or "Claude CLI returned an error.")
+                        raise ClientError(f"Claude CLI error: {msg[:300]}")
+                    if isinstance(ev.get("result"), str) and ev["result"].strip():
+                        result_text = ev["result"].strip()
+                elif etype == "assistant":
+                    msg = ev.get("message")
+                    if isinstance(msg, dict):
+                        txt = _extract_output(msg)
+                        if txt:
+                            assistant_chunks.append(txt)
+            stderr_text = proc.stderr.read().strip()
+            code = proc.wait(timeout=15)
+            if abort():
+                raise CancelledError("Stopped by user.")
+            if code != 0 and not result_text and not assistant_chunks:
+                detail = stderr_text[:300] or f"exit code {code}"
+                raise ClientError(f"Claude CLI failed: {detail}")
+            text = result_text or "\n".join(assistant_chunks).strip()
+            if not text:
+                raise ClientError("Claude CLI returned an empty response.")
+            return text
+        except subprocess.TimeoutExpired as exc:
+            proc.kill()
+            raise ClientError("Claude CLI timed out waiting to finish.") from exc
+        finally:
+            with self._lock:
+                if self._active_proc is proc:
+                    self._active_proc = None
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
     def _stream_request(
         self, body: dict[str, Any], abort: Callable[[], bool], *,
         use_api_key: bool | None = None, api_key: str | None = None, base_url: str | None = None,
     ) -> str:
         if use_api_key is None or api_key is None or base_url is None:
-            _, _, _, use_api_key, api_key, base_url = self._snapshot()
+            _, _, _, use_api_key, api_key, base_url, _ = self._snapshot()
         sess = self._get_session()
         is_local = is_local_base_url(base_url)
         req_timeout = (5, 180) if is_local else (8, 60)
@@ -384,6 +635,30 @@ class CodexClient:
         raise last_err or ClientError("Model request failed.")
 
 
+def _anthropic_messages(
+    prompt: str, b64_jpeg: str, *, history: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Build Anthropic /v1/messages turn list with alternating roles and final base64 JPEG screenshot."""
+    msgs: list[dict[str, Any]] = []
+    for h in list(history or ())[-8:]:
+        txt = " ".join(c.get("text", "") for c in (h.get("content") or ()) if isinstance(c, dict)).strip()
+        if not txt:
+            continue
+        role = "assistant" if h.get("role") == "assistant" else "user"
+        if msgs and msgs[-1]["role"] == role and isinstance(msgs[-1]["content"], str):
+            msgs[-1]["content"] += "\n" + txt
+        else:
+            msgs.append({"role": role, "content": txt})
+    user_content: list[dict[str, Any]] = [
+        {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": b64_jpeg}},
+        {"type": "text", "text": prompt},
+    ]
+    if msgs and msgs[-1]["role"] == "user" and isinstance(msgs[-1]["content"], str):
+        user_content.insert(0, {"type": "text", "text": msgs.pop()["content"]})
+    msgs.append({"role": "user", "content": user_content})
+    return msgs
+
+
 def _extract_output(payload: dict[str, Any]) -> str:
     choices = payload.get("choices")
     if isinstance(choices, list) and choices and isinstance(choices[0], dict):
@@ -393,6 +668,16 @@ def _extract_output(payload: dict[str, Any]) -> str:
         delta = (choices[0].get("delta") or {}).get("content")
         if isinstance(delta, str):
             return delta
+    # Anthropic Messages API response: {"content": [{"type": "text", "text": "..."}]}
+    content_blocks = payload.get("content")
+    if isinstance(content_blocks, list):
+        anthro = " ".join(
+            c["text"]
+            for c in content_blocks
+            if isinstance(c, dict) and c.get("type") == "text" and isinstance(c.get("text"), str)
+        ).strip()
+        if anthro:
+            return anthro
     return " ".join(
         c["text"]
         for item in (payload.get("output") or ()) if isinstance(item, dict) and item.get("type") == "message"
@@ -445,6 +730,10 @@ def _read_sse_text(resp: requests.Response, abort: Callable[[], bool]) -> str:
             txt = _extract_output(ev.get("response") or {})
             if txt:
                 done.append(txt)
+        elif etype == "content_block_delta":
+            delta = ev.get("delta")
+            if isinstance(delta, dict) and isinstance(delta.get("text"), str):
+                deltas.append(delta["text"])
         elif "choices" in ev:
             chunk = _extract_output(ev)
             if chunk:

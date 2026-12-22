@@ -454,6 +454,85 @@ class ClientTests(unittest.TestCase):
         with self.assertRaises(ClientError):
             discover_local_models("https://api.openai.com/v1")
 
+    def test_anthropic_api_provider_uses_native_messages_endpoint(self) -> None:
+        ok = MagicMock(status_code=200)
+        ok.__enter__.return_value = ok
+        step = json.dumps({"kind": "answer", "say": "Hello from Claude.", "actions": []})
+        ok.iter_lines.return_value = iter([json.dumps({"content": [{"type": "text", "text": step}]})])
+        session = MagicMock()
+        session.post.return_value = ok
+        env_patch = {
+            "OPENDIVE_PROVIDER": "claude",
+            "ANTHROPIC_API_KEY": "sk-ant-test",
+            "OPENDIVE_MODEL": "claude-sonnet-4-6",
+        }
+        with patch.dict("os.environ", env_patch, clear=True):
+            client = CodexClient(session=session)
+            self.assertEqual(client.provider_summary, "claude-sonnet-4-6 · Claude API")
+            res = client.decide("hi", b"jpg")
+        self.assertEqual(res["say"], "Hello from Claude.")
+        call = session.post.call_args
+        self.assertEqual(call.args[0], "https://api.anthropic.com/v1/messages")
+        self.assertEqual(call.kwargs["headers"]["x-api-key"], "sk-ant-test")
+        self.assertEqual(call.kwargs["headers"]["anthropic-version"], "2023-06-01")
+        self.assertNotIn("Authorization", call.kwargs["headers"])
+        content = call.kwargs["json"]["messages"][-1]["content"]
+        self.assertEqual(content[0]["type"], "image")
+        self.assertEqual(content[0]["source"]["type"], "base64")
+
+    def test_claude_cli_provider_invokes_subprocess_without_api_key(self) -> None:
+        step = json.dumps({"kind": "done", "say": "From Claude CLI.", "actions": []})
+        fake_proc = MagicMock()
+        fake_proc.stdin = io.StringIO()
+        fake_proc.stdout = iter([json.dumps({"type": "result", "result": step}) + "\n"])
+        fake_proc.stderr = io.StringIO("")
+        fake_proc.wait.return_value = 0
+        fake_proc.poll.return_value = 0
+
+        env_patch = {
+            "OPENDIVE_PROVIDER": "claude_cli",
+            "OPENDIVE_MODEL": "claude-sonnet-4-6",
+            "ANTHROPIC_API_KEY": "should-not-leak",
+        }
+        with (
+            patch.dict("os.environ", env_patch, clear=True),
+            patch("opendive.client.find_claude_cli", return_value="/usr/bin/claude"),
+            patch("opendive.client.subprocess.Popen", return_value=fake_proc) as popen,
+        ):
+            client = CodexClient()
+            self.assertEqual(client.provider_summary, "claude-sonnet-4-6 · Claude (CLI)")
+            res = client.decide("open calc", b"jpg")
+        self.assertEqual(res["say"], "From Claude CLI.")
+        popen_env = popen.call_args.kwargs["env"]
+        self.assertNotIn("ANTHROPIC_API_KEY", popen_env)
+        self.assertIn("--input-format", popen.call_args.args[0])
+
+    def test_gemini_and_grok_builtin_presets_route_to_official_endpoints(self) -> None:
+        for provider, key_var, model, expected_url, expected_summary in (
+            ("gemini", "GEMINI_API_KEY", "gemini-2.5-flash",
+             "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", "gemini-2.5-flash · Gemini"),
+            ("grok", "XAI_API_KEY", "grok-4",
+             "https://api.x.ai/v1/chat/completions", "grok-4 · Grok"),
+        ):
+            ok = MagicMock(status_code=200)
+            ok.__enter__.return_value = ok
+            step = json.dumps({"kind": "answer", "say": f"Hi from {provider}.", "actions": []})
+            ok.iter_lines.return_value = iter([json.dumps({"choices": [{"message": {"content": step}}]})])
+            session = MagicMock()
+            session.post.return_value = ok
+            env_patch = {
+                "OPENDIVE_PROVIDER": provider,
+                key_var: f"key-{provider}",
+                "OPENDIVE_MODEL": model,
+            }
+            with patch.dict("os.environ", env_patch, clear=True):
+                client = CodexClient(session=session)
+                self.assertEqual(client.provider_summary, expected_summary)
+                res = client.decide("hi", b"jpg")
+            self.assertEqual(res["say"], f"Hi from {provider}.")
+            self.assertEqual(session.post.call_args.args[0], expected_url)
+            self.assertEqual(session.post.call_args.kwargs["headers"]["Authorization"], f"Bearer key-{provider}")
+
 
 class _FakeDriver:
     def __init__(self) -> None:

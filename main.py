@@ -262,7 +262,7 @@ def _run_desktop(model: str | None, *, base_url: str | None = None, live_window:
             email = self._account_email()
             summary = (
                 self._client.provider_summary
-                + (f" ({email})" if email and not self._client._use_api_key else "")
+                + (f" ({email})" if email and self._client.uses_chatgpt else "")
             )
             connected = bool(email or self._client._use_api_key)
             if self._tray is not None:
@@ -292,7 +292,8 @@ def _run_desktop(model: str | None, *, base_url: str | None = None, live_window:
         def _open_settings(self) -> None:
             if self._settings is None:
                 dlg = SettingsDialog(
-                    email=self._account_email(), model=self._client.model, dark=self._dark,
+                    email=self._account_email(), model=self._client.model,
+                    active_provider=self._client.active_provider, dark=self._dark,
                     orb_color=env("OPENDIVE_ORB_COLOR", "purple").lower(),
                     speak_replies=self._speak_replies,
                     listen_on_start=env_bool("OPENDIVE_VOICE_LISTEN", False),
@@ -301,6 +302,8 @@ def _run_desktop(model: str | None, *, base_url: str | None = None, live_window:
                 dlg.chatgpt_login_requested.connect(self._start_login)
                 dlg.chatgpt_use_requested.connect(self._use_chatgpt_provider)
                 dlg.chatgpt_logout_requested.connect(self._sign_out)
+                dlg.claude_cli_saved.connect(self._save_claude_cli_provider)
+                dlg.provider_api_saved.connect(self._save_preset_api_provider)
                 dlg.local_provider_saved.connect(self._save_local_provider)
                 dlg.api_key_saved.connect(self._save_api_provider)
                 dlg.dark_mode_toggled.connect(self._set_dark_mode)
@@ -336,15 +339,42 @@ def _run_desktop(model: str | None, *, base_url: str | None = None, live_window:
             save_env({"OPENDIVE_SPEAK_REPLIES": "1" if on else "0"})
 
         def _use_chatgpt_provider(self) -> None:
-            updates = {"OPENDIVE_USE_API_KEY": "0", "OPENDIVE_USE_LOCAL": "0"}
-            if self._client._is_custom_compat() or "/" in self._client.model:
+            updates = {"OPENDIVE_PROVIDER": "chatgpt", "OPENDIVE_USE_API_KEY": "0", "OPENDIVE_USE_LOCAL": "0"}
+            if self._client._is_custom_compat() or not self._client.uses_chatgpt or "/" in self._client.model:
                 updates["OPENDIVE_MODEL"] = DEFAULT_MODEL
             save_env(updates)
             self._refresh_account()
             self._show_status(f"Switched to {self._client.provider_summary}.")
 
+        def _save_claude_cli_provider(self, model_id: str) -> None:
+            save_env({
+                "OPENDIVE_PROVIDER": "claude_cli",
+                "OPENDIVE_MODEL": model_id,
+                "OPENDIVE_USE_API_KEY": "0",
+                "OPENDIVE_USE_LOCAL": "0",
+            })
+            self._refresh_account()
+            self._show_status(f"Connected Claude subscription: {self._client.provider_summary}.")
+
+        def _save_preset_api_provider(self, provider: str, api_key: str, model_id: str) -> None:
+            key_var = {
+                "claude": "ANTHROPIC_API_KEY",
+                "gemini": "GEMINI_API_KEY",
+                "grok": "XAI_API_KEY",
+            }.get(provider, "OPENAI_API_KEY")
+            save_env({
+                key_var: api_key,
+                "OPENDIVE_PROVIDER": provider,
+                "OPENDIVE_MODEL": model_id,
+                "OPENDIVE_USE_API_KEY": "1",
+                "OPENDIVE_USE_LOCAL": "0",
+            })
+            self._refresh_account()
+            self._show_status(f"Connected {self._client.provider_summary}.")
+
         def _save_local_provider(self, base_url: str, model_id: str) -> None:
             save_env({
+                "OPENDIVE_PROVIDER": "local",
                 "OPENDIVE_API_BASE_URL": base_url,
                 "OPENDIVE_MODEL": model_id,
                 "OPENDIVE_USE_LOCAL": "1",
@@ -355,6 +385,7 @@ def _run_desktop(model: str | None, *, base_url: str | None = None, live_window:
 
         def _save_api_provider(self, api_key: str, base_url: str, model_id: str) -> None:
             save_env({
+                "OPENDIVE_PROVIDER": "api",
                 "OPENAI_API_KEY": api_key,
                 "OPENDIVE_API_BASE_URL": base_url,
                 "OPENDIVE_MODEL": model_id,
@@ -683,8 +714,8 @@ def _run_desktop(model: str | None, *, base_url: str | None = None, live_window:
             def _do():
                 try:
                     auth.login()
-                    updates = {"OPENDIVE_USE_API_KEY": "0", "OPENDIVE_USE_LOCAL": "0"}
-                    if self._client._is_custom_compat() or "/" in self._client.model:
+                    updates = {"OPENDIVE_PROVIDER": "chatgpt", "OPENDIVE_USE_API_KEY": "0", "OPENDIVE_USE_LOCAL": "0"}
+                    if self._client._is_custom_compat() or not self._client.uses_chatgpt or "/" in self._client.model:
                         updates["OPENDIVE_MODEL"] = DEFAULT_MODEL
                     save_env(updates)
                     email = auth.account_email() or "ChatGPT"
