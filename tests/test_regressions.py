@@ -958,3 +958,41 @@ def test_40_what_you_say_or_type_is_not_logged(desktop, monkeypatch, caplog):
     make_agent(act({"kind": "type", "text": "hunter2"}), DONE, driver=driver).run("log in")
     assert "transcribed 4 words" in caplog.text and "Step failed (type): blocked" in caplog.text
     assert "hunter2" not in caplog.text
+
+
+@pytest.fixture
+def claude_cli(clean_env, monkeypatch, tmp_path):
+    """Asks the Claude CLI provider, with a small Python program in place of the CLI."""
+    clean_env("OPENDIVE_PROVIDER", "claude_cli")
+
+    def ask(program):
+        script = tmp_path / "cli.py"
+        script.write_text("import json, sys, time\n" + program, encoding="utf-8")
+        monkeypatch.setattr(opendive.client, "find_claude_cli", lambda: "claude")
+        monkeypatch.setattr(opendive.client, "claude_command", lambda _cli: [sys.executable, str(script)])
+        return CodexClient().decide("hi", b"jpg")
+
+    return ask
+
+
+def test_41_a_chatty_cli_does_not_block(claude_cli):
+    answer = claude_cli("""
+sys.stderr.write("warning " * 40_000)
+sys.stdin.read()
+step = json.dumps({"kind": "answer", "say": "Hi", "actions": []})
+print(json.dumps({"type": "result", "result": step}))
+""")
+    assert answer["say"] == "Hi"
+
+
+def test_41_a_cli_that_hangs_is_stopped(claude_cli, monkeypatch):
+    monkeypatch.setattr(opendive.client, "CLAUDE_CLI_TIMEOUT_S", 1.0)
+    started = time.monotonic()
+    with pytest.raises(ClientError, match="did not answer within 1 seconds"):
+        claude_cli("time.sleep(30)")
+    assert time.monotonic() - started < 10
+
+
+def test_41_the_clis_own_error_is_shown(claude_cli):
+    with pytest.raises(ClientError, match="Please run claude to sign in"):
+        claude_cli("sys.stdin.read(); sys.stderr.write('Please run claude to sign in'); sys.exit(1)")

@@ -27,6 +27,7 @@ OPENAI_BASE = "https://api.openai.com/v1"
 ANTHROPIC_BASE = "https://api.anthropic.com/v1"
 ANTHROPIC_VERSION = "2023-06-01"
 ANTHROPIC_MAX_TOKENS = 16_000  # covers the model's thinking as well as its answer
+CLAUDE_CLI_TIMEOUT_S = 120.0
 GEMINI_OPENAI_BASE = "https://generativelanguage.googleapis.com/v1beta/openai"
 XAI_BASE = "https://api.x.ai/v1"
 RETRYABLE = frozenset({429, 500, 502, 503, 504, 529})  # 529: Claude is overloaded
@@ -579,13 +580,31 @@ class CodexClient:
             raise ClientError(f"Could not launch Claude CLI ({cli}): {exc}") from exc
         with self._lock:
             self._active_proc = proc
+        timed_out = threading.Event()
+
+        def give_up() -> None:
+            timed_out.set()
+            proc.kill()
+
+        watchdog = threading.Timer(CLAUDE_CLI_TIMEOUT_S, give_up)
+        watchdog.daemon = True
+        watchdog.start()
         try:
             assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+            # Read the error output all along: once its buffer is full, the CLI would wait for us forever.
+            errors: list[str] = []
+            stderr = proc.stderr
+            drain = threading.Thread(target=lambda: errors.append(stderr.read()), name="opendive-cli-err", daemon=True)
+            drain.start()
             try:
                 proc.stdin.write(payload)
                 proc.stdin.close()
             except OSError as exc:
-                raise ClientError(f"Failed sending screenshot to Claude CLI: {exc}") from exc
+                if timed_out.is_set():
+                    raise ClientError(f"Claude CLI did not answer within {CLAUDE_CLI_TIMEOUT_S:.0f} seconds.") from exc
+                drain.join(2)
+                detail = "".join(errors).strip()[:300] or exc
+                raise ClientError(f"Failed sending screenshot to Claude CLI: {detail}") from exc
             result_text = ""
             assistant_chunks: list[str] = []
             for raw_line in proc.stdout:
@@ -614,10 +633,13 @@ class CodexClient:
                         txt = _extract_output(msg)
                         if txt:
                             assistant_chunks.append(txt)
-            stderr_text = proc.stderr.read().strip()
             code = proc.wait(timeout=15)
             if abort():
                 raise CancelledError("Stopped by user.")
+            if timed_out.is_set():
+                raise ClientError(f"Claude CLI did not answer within {CLAUDE_CLI_TIMEOUT_S:.0f} seconds.")
+            drain.join(2)
+            stderr_text = "".join(errors).strip()
             if code != 0 and not result_text and not assistant_chunks:
                 detail = stderr_text[:300] or f"exit code {code}"
                 raise ClientError(f"Claude CLI failed: {detail}")
@@ -629,6 +651,7 @@ class CodexClient:
             proc.kill()
             raise ClientError("Claude CLI timed out waiting to finish.") from exc
         finally:
+            watchdog.cancel()
             with self._lock:
                 if self._active_proc is proc:
                     self._active_proc = None
