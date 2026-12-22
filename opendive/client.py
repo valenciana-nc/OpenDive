@@ -246,21 +246,12 @@ class CodexClient:
         self._explicit_effort = effort
         self._explicit_fast = fast
         self._explicit_base_url = base_url.strip().rstrip("/") if base_url else None
-        self._injected_session = session
-        self._tls = threading.local()
+        # Shared by all requests, so that a new command reuses the open connection of the previous one.
+        self._session = session or requests.Session()
         self._lock = threading.RLock()
         self._active_resp: requests.Response | None = None
         self._active_proc: subprocess.Popen[str] | None = None
         self.reload()
-
-    def _get_session(self) -> requests.Session:
-        if self._injected_session is not None:
-            return self._injected_session
-        sess = getattr(self._tls, "session", None)
-        if sess is None:
-            sess = requests.Session()
-            self._tls.session = sess
-        return sess
 
     def abort_active(self) -> None:
         """Close any active streaming HTTP response or CLI subprocess so cancellation unblocks promptly."""
@@ -671,13 +662,12 @@ class CodexClient:
     ) -> str:
         if use_api_key is None or api_key is None or base_url is None:
             _, _, _, use_api_key, api_key, base_url, _ = self._snapshot()
-        sess = self._get_session()
         return self._interruptible(
             lambda stopped: self._send_request(
-                sess, body, stopped, use_api_key=use_api_key, api_key=api_key, base_url=base_url), abort)
+                body, stopped, use_api_key=use_api_key, api_key=api_key, base_url=base_url), abort)
 
     def _send_request(
-        self, sess: requests.Session, body: dict[str, Any], abort: Callable[[], bool], *,
+        self, body: dict[str, Any], abort: Callable[[], bool], *,
         use_api_key: bool, api_key: str, base_url: str,
     ) -> str:
         is_local = is_local_base_url(base_url)
@@ -693,7 +683,7 @@ class CodexClient:
             refresh_now = False
             headers["X-Client-Request-Id"] = uuid.uuid4().hex
             try:
-                with sess.post(url, headers=headers, json=body, timeout=req_timeout, stream=True) as resp:
+                with self._session.post(url, headers=headers, json=body, timeout=req_timeout, stream=True) as resp:
                     if abort():
                         raise CancelledError("Stopped by user.")
                     with self._lock:
