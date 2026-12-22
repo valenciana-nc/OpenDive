@@ -13,6 +13,8 @@ from ctypes import wintypes
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
+from . import user_data_dir
+
 log = logging.getLogger("opendive.win32")
 
 _INPUT_MOUSE = 0
@@ -650,8 +652,12 @@ def setup_windows_app(root: Path, icon_path: Path) -> list[Path]:
     if appdata:
         destinations.append(Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "OpenDive.lnk")
 
+    marker = user_data_dir() / "shortcuts-created"
+    created_before = marker.exists()
     created: list[Path] = []
     for path in destinations:
+        if created_before and not path.exists():
+            continue  # the user deleted this one
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             link = pythoncom.CoCreateInstance(shell.CLSID_ShellLink, None, pythoncom.CLSCTX_INPROC_SERVER, shell.IID_IShellLink)
@@ -667,6 +673,12 @@ def setup_windows_app(root: Path, icon_path: Path) -> list[Path]:
             created.append(path)
         except Exception:
             continue
+    if created and not created_before:
+        try:
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.touch()
+        except OSError as exc:
+            log.warning("Could not remember the shortcuts: %s", exc)
     if created:
         try:
             ctypes.windll.shell32.SHChangeNotify(0x08000000, 0x0000, None, None)

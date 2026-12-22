@@ -1072,3 +1072,19 @@ def test_45_commands_share_one_connection(model_server):
         command.start()
         command.join(10)
     assert replies == ["Hi"] * 3 and model_server.connections == 1
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="needs Windows")
+def test_46_a_deleted_shortcut_stays_deleted(tmp_path, monkeypatch):
+    pytest.importorskip("win32com.shell")
+    monkeypatch.setenv("APPDATA", str(tmp_path / "roaming"))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+    monkeypatch.setattr(ctypes.windll.shell32, "SHGetFolderPathW", lambda *_a: 1)  # so it asks for the home folder
+    monkeypatch.setattr(win32_input.Path, "home", lambda: tmp_path / "home")
+    app = tmp_path / "app"
+    app.mkdir()
+    desktop, start_menu = created = win32_input.setup_windows_app(app, app / "x.ico")
+    assert all(tmp_path in path.parents and path.is_file() for path in created)
+    desktop.unlink()
+    assert win32_input.setup_windows_app(app, app / "x.ico") == [start_menu]  # kept up to date
+    assert not desktop.exists()
