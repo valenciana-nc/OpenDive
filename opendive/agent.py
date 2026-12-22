@@ -187,10 +187,10 @@ class SkydiveAgent:
                 try:
                     dec = self.client.decide(
                         goal, frame.jpeg, window_title=title, history=list(history), note=note,
-                        should_abort=lambda: abort() or took_mouse(),
+                        should_abort=lambda: abort() or took_mouse() or time.monotonic() >= deadline,
                     )
                 except CancelledError:
-                    check_cancel()  # say which of the two it was
+                    check_cancel()  # say which of the three it was
                     raise
                 check_cancel()
                 kind, say, actions = dec["kind"], dec["say"], dec["actions"]

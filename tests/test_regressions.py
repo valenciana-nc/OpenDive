@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import os
+import socket
 import sys
+import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -10,7 +12,7 @@ import pytest
 
 from opendive import hotkeys, safety, win32_input
 from opendive.agent import SkydiveAgent
-from opendive.client import CancelledError
+from opendive.client import CancelledError, CodexClient
 from tests.test_opendive import _FakeCapture, _FakeDriver
 
 DONE = {"kind": "done", "say": "ok", "actions": []}
@@ -273,3 +275,42 @@ def test_09_escape_closes_the_answer(desktop):
     desktop.c._on_reply(LONG_ANSWER, True)
     desktop.keys["press"](keyboard.Key.esc)
     assert not desktop.c._card.isVisible()
+
+
+@pytest.fixture
+def silent_server():
+    """Accepts connections and never answers, like a local model that is still thinking."""
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        yield f"http://127.0.0.1:{server.getsockname()[1]}/v1"
+
+
+def test_10_escape_stops_a_request_the_server_is_not_answering(silent_server):
+    client = CodexClient(model="m", base_url=silent_server)
+    started = time.monotonic()
+    with pytest.raises(CancelledError):
+        client.decide("hi", b"jpg", should_abort=lambda: time.monotonic() - started > 0.2)
+    assert time.monotonic() - started < 1.5
+
+
+def test_10_the_time_budget_also_limits_one_slow_request(silent_server):
+    agent = make_agent(driver=_FakeDriver())
+    agent.client, agent.timeout_s = CodexClient(model="m", base_url=silent_server), 0.3
+    started = time.monotonic()
+    report = agent.run("hi")
+    assert report.status == "stopped" and "time budget" in report.reply
+    assert time.monotonic() - started < 1.5
+
+
+def test_10_the_callers_stop_check_never_runs_on_the_request_thread(silent_server):
+    import threading
+
+    seen = set()
+
+    def stop():
+        seen.add(threading.current_thread())
+        return len(seen) > 1 or time.monotonic() - started > 0.15
+
+    started = time.monotonic()
+    with pytest.raises(CancelledError):
+        CodexClient(model="m", base_url=silent_server).decide("hi", b"jpg", should_abort=stop)
+    assert seen == {threading.current_thread()}

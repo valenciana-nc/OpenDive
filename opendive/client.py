@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import queue
 import re
 import shutil
 import subprocess
@@ -240,6 +241,40 @@ class CodexClient:
             except Exception:
                 pass
 
+    def _interruptible(self, work: Callable[[Callable[[], bool]], str], abort: Callable[[], bool]) -> str:
+        """Run a blocking request on a helper thread, so the caller can stop waiting at any moment.
+
+        A server may hold a request open for minutes before it answers. The helper sees the stop through
+        its own flag and never calls abort(), which may only be safe on the caller's thread.
+        """
+        stopped: threading.Event = threading.Event()
+        box: queue.SimpleQueue[tuple[str, BaseException | None]] = queue.SimpleQueue()
+
+        def run() -> None:
+            try:
+                box.put((work(stopped.is_set), None))
+            except BaseException as exc:
+                box.put(("", exc))
+
+        if abort():
+            raise CancelledError("Stopped by user.")
+        threading.Thread(target=run, name="opendive-request", daemon=True).start()
+        try:
+            while True:
+                try:
+                    text, error = box.get(timeout=0.03)
+                except queue.Empty:
+                    if abort():
+                        stopped.set()
+                        self.abort_active()
+                        raise CancelledError("Stopped by user.") from None
+                    continue
+                if error is not None:
+                    raise error
+                return text
+        finally:
+            stopped.set()
+
     def reload(self) -> None:
         with self._lock:
             self.model = self._explicit_model or env("OPENDIVE_MODEL", DEFAULT_MODEL)
@@ -397,7 +432,8 @@ class CodexClient:
         prompt = f"Goal: {goal}" + (f"\nActive window: {window_title}" if window_title else "") + (f"\nLast step: {note}" if note else "")
         b64_jpeg = base64.b64encode(jpeg).decode("ascii")
         if provider == "claude_cli":
-            return _parse_step(self._decide_claude_cli(model, prompt, b64_jpeg, history=history, abort=abort))
+            return _parse_step(self._interruptible(
+                lambda stopped: self._decide_claude_cli(model, prompt, b64_jpeg, history=history, abort=stopped), abort))
         if use_api_key and is_anthropic_base_url(base_url):
             msgs = _anthropic_messages(prompt, b64_jpeg, history=history)
             body: dict[str, Any] = {
@@ -562,6 +598,14 @@ class CodexClient:
         if use_api_key is None or api_key is None or base_url is None:
             _, _, _, use_api_key, api_key, base_url, _ = self._snapshot()
         sess = self._get_session()
+        return self._interruptible(
+            lambda stopped: self._send_request(
+                sess, body, stopped, use_api_key=use_api_key, api_key=api_key, base_url=base_url), abort)
+
+    def _send_request(
+        self, sess: requests.Session, body: dict[str, Any], abort: Callable[[], bool], *,
+        use_api_key: bool, api_key: str, base_url: str,
+    ) -> str:
         is_local = is_local_base_url(base_url)
         req_timeout = (5, 180) if is_local else (8, 60)
         refreshed, transient_failures, last_err = False, 0, None
@@ -574,6 +618,8 @@ class CodexClient:
             headers["X-Client-Request-Id"] = uuid.uuid4().hex
             try:
                 with sess.post(url, headers=headers, json=body, timeout=req_timeout, stream=True) as resp:
+                    if abort():
+                        raise CancelledError("Stopped by user.")
                     with self._lock:
                         self._active_resp = resp
                     try:
